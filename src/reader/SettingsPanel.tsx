@@ -1,3 +1,11 @@
+import { useEffect, useState } from 'react';
+import { getSetting, setSetting } from '../core/db';
+import {
+  chatCompletion,
+  DEFAULT_DEEPSEEK_BASE_URL,
+  SETTING_DEEPSEEK_API_KEY,
+  SETTING_DEEPSEEK_BASE_URL,
+} from '../translate/deepseek';
 import { THEMES, useReaderSettings } from './useReaderSettings';
 import type { FontKey, ThemeKey } from './useReaderSettings';
 
@@ -36,6 +44,68 @@ function RangeRow({ label, value, min, max, step, onChange }: RangeRowProps) {
 export default function SettingsPanel() {
   const s = useReaderSettings();
 
+  const [apiKey, setApiKey] = useState('');
+  const [baseUrl, setBaseUrl] = useState('');
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const [savedKey, savedBaseUrl] = await Promise.all([
+        getSetting<string>(SETTING_DEEPSEEK_API_KEY),
+        getSetting<string>(SETTING_DEEPSEEK_BASE_URL),
+      ]);
+      if (cancelled) return;
+      if (typeof savedKey === 'string') setApiKey(savedKey);
+      if (typeof savedBaseUrl === 'string') setBaseUrl(savedBaseUrl);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  function saveApiKey() {
+    void setSetting(SETTING_DEEPSEEK_API_KEY, apiKey.trim());
+  }
+
+  function saveBaseUrl() {
+    void setSetting(SETTING_DEEPSEEK_BASE_URL, baseUrl.trim());
+  }
+
+  async function onTestConnection() {
+    const trimmedKey = apiKey.trim();
+    const trimmedBaseUrl = baseUrl.trim();
+    void setSetting(SETTING_DEEPSEEK_API_KEY, trimmedKey);
+    void setSetting(SETTING_DEEPSEEK_BASE_URL, trimmedBaseUrl);
+
+    setTesting(true);
+    setTestResult(null);
+    const t0 = performance.now();
+    try {
+      const reply = await chatCompletion({
+        apiKey: trimmedKey,
+        baseUrl: trimmedBaseUrl || undefined,
+        messages: [{ role: 'user', content: 'Reply with OK.' }],
+        maxTokens: 16,
+      });
+      const ms = Math.round(performance.now() - t0);
+      setTestResult({
+        ok: true,
+        message: `连接成功（${ms} ms）：${reply.trim()}`,
+      });
+    } catch (err) {
+      const raw = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+      const safeMessage = trimmedKey ? raw.split(trimmedKey).join('[REDACTED]') : raw;
+      setTestResult({
+        ok: false,
+        message: safeMessage,
+      });
+    } finally {
+      setTesting(false);
+    }
+  }
+
   return (
     <div className="panel settings">
       <div className="row">
@@ -71,6 +141,62 @@ export default function SettingsPanel() {
       <RangeRow label="行距" value={s.lineHeight} min={1.2} max={2.6} step={0.1} onChange={(v) => s.update({ lineHeight: v })} />
       <RangeRow label="段距" value={s.paragraphGap} min={0} max={2} step={0.1} onChange={(v) => s.update({ paragraphGap: v })} />
       <RangeRow label="页宽" value={s.pageWidth} min={480} max={1000} step={20} onChange={(v) => s.update({ pageWidth: v })} />
+
+      <div className="settings-section">
+        <div className="settings-section-title">翻译</div>
+
+        <div className="row">
+          <label className="wide" htmlFor="deepseek-api-key">
+            API Key
+          </label>
+          <input
+            id="deepseek-api-key"
+            type="password"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder="sk-..."
+            value={apiKey}
+            onChange={(e) => setApiKey(e.target.value)}
+            onBlur={saveApiKey}
+          />
+        </div>
+
+        <div className="row">
+          <label className="wide" htmlFor="deepseek-base-url">
+            Base URL
+          </label>
+          <input
+            id="deepseek-base-url"
+            type="url"
+            autoComplete="off"
+            spellCheck={false}
+            placeholder={DEFAULT_DEEPSEEK_BASE_URL}
+            value={baseUrl}
+            onChange={(e) => setBaseUrl(e.target.value)}
+            onBlur={saveBaseUrl}
+          />
+        </div>
+
+        <div className="row">
+          <button
+            type="button"
+            className="test-btn"
+            disabled={testing}
+            onClick={() => void onTestConnection()}
+          >
+            {testing ? '测试中…' : '测试连接'}
+          </button>
+        </div>
+
+        {testResult && (
+          <div className={`test-status ${testResult.ok ? 'ok' : 'err'}`}>
+            <div>{testResult.message}</div>
+            {!testResult.ok && (
+              <div className="test-hint">如果是跨域或网络问题，请打开 F12 控制台查看详细信息。</div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }
