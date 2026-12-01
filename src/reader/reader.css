@@ -1,0 +1,269 @@
+.reader-root {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--fg);
+}
+
+.reader-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid color-mix(in srgb, var(--fg) 15%, transparent);
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+}
+
+.reader-bar .title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: center;
+  font-size: 14px;
+  opacity: 0.8;
+}
+
+.reader-bar button {
+  background: transparent;
+  color: inherit;
+  border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent);
+  border-radius: 6px;
+  padding: 4px 10px;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+/* overflow-anchor: none —— 关闭浏览器自带的滚动锚定，前插章节时的位置补偿由代码统一负责 */
+.reader-scroll {
+  flex: 1;
+  overflow-y: auto;
+  overflow-anchor: none;
+  -webkit-overflow-scrolling: touch;
+}
+
+.sentinel {
+  height: 1px;
+}
+
+.reader-content {
+  max-width: var(--width);
+  margin: 0 auto;
+  padding: 24px 20px 30vh;
+  font-family: var(--font);
+  font-size: var(--size);
+  line-height: var(--lh);
+}
+
+.loading,
+.the-end {
+  text-align: center;
+  opacity: 0.6;
+  font-family: system-ui, sans-serif;
+  font-size: 14px;
+}
+
+.chapter + .chapter {
+  margin-top: 3em;
+  padding-top: 2em;
+  border-top: 1px solid color-mix(in srgb, var(--fg) 15%, transparent);
+}
+
+/* ---- 段落内容 ---- */
+.para {
+  margin: 0 0 calc(var(--gap) * 1em);
+  overflow-wrap: break-word;
+}
+
+.para > * {
+  margin-top: 0;
+  margin-bottom: 0;
+}
+
+.para > h1,
+.para > h2,
+.para > h3,
+.para > h4,
+.para > h5,
+.para > h6 {
+  margin-top: 1.2em;
+  line-height: 1.3;
+}
+
+.para > h1 { font-size: 1.7em; }
+.para > h2 { font-size: 1.45em; }
+.para > h3 { font-size: 1.25em; }
+.para > h4,
+.para > h5,
+.para > h6 { font-size: 1.05em; }
+
+.para img {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  margin: 0 auto;
+}
+
+.para a {
+  color: inherit;
+  text-decoration: underline;
+}
+
+.para blockquote {
+  margin: 0;
+  padding-left: 1em;
+  border-left: 3px solid color-mix(in srgb, var(--fg) 30%, transparent);
+}
+
+.para ul,
+.para ol {
+  padding-left: 1.5em;
+}
+
+.para pre {
+  overflow-x: auto;
+  white-space: pre;
+  font-size: 0.85em;
+  line-height: 1.5;
+  padding: 0.6em 0.8em;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--fg) 8%, transparent);
+}
+
+.para code {
+  font-family: ui-monospace, Consolas, 'Courier New', monospace;
+  font-size: 0.9em;
+}
+
+.para table {
+  display: block;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+}
+
+.para th,
+.para td {
+  border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent);
+  padding: 0.3em 0.6em;
+}
+
+/* ---- 面板（设置 / 目录）：电脑在右上角，手机从底部弹出 ---- */
+.backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9;
+}
+
+.panel {
+  position: fixed;
+  z-index: 10;
+  top: 52px;
+  right: 12px;
+  width: 340px;
+  max-height: calc(100vh - 68px);
+  overflow-y: auto;
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--fg) 20%, transparent);
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  font-size: 14px;
+}
+
+.panel.toc {
+  right: auto;
+  left: 12px;
+  padding: 8px;
+}
+
+.toc-item {
+  display: block;
+  width: 100%;
+  text-align: left;
+  padding: 9px 10px;
+  background: transparent;
+  color: inherit;
+  border: 0;
+  border-radius: 6px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.toc-item:hover {
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0;
+}
+
+.row label {
+  flex: none;
+  width: 40px;
+}
+
+.row input[type='range'] {
+  flex: 1;
+  min-width: 0;
+}
+
+.row select {
+  flex: 1;
+  padding: 4px;
+  font: inherit;
+}
+
+.row .val {
+  flex: none;
+  width: 34px;
+  text-align: right;
+  opacity: 0.7;
+}
+
+.swatches {
+  display: flex;
+  gap: 10px;
+}
+
+.swatch {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--fg) 25%, transparent);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.swatch.active {
+  border-color: #3b82f6;
+  box-shadow: 0 0 0 2px #3b82f6;
+}
+
+@media (max-width: 700px) {
+  .panel,
+  .panel.toc {
+    top: auto;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    width: auto;
+    max-height: 65vh;
+    border-radius: 14px 14px 0 0;
+  }
+
+  .reader-content {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+}

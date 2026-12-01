@@ -1,0 +1,41 @@
+import { db } from './db';
+import { parseBookFile } from './parsers';
+import type { Book, Chapter } from './types';
+
+export interface ImportResult {
+  book: Book;
+  alreadyExisted: boolean;
+}
+
+/** 解析并存入本地数据库。同一本书（文件内容相同）不会重复导入 */
+export async function importBookFile(file: File): Promise<ImportResult> {
+  const parsed = await parseBookFile(file);
+
+  const existing = await db.books.get(parsed.book.id);
+  if (existing) return { book: existing, alreadyExisted: true };
+
+  await db.transaction('rw', db.books, db.chapters, async () => {
+    await db.books.add(parsed.book);
+    await db.chapters.bulkAdd(parsed.chapters);
+  });
+  return { book: parsed.book, alreadyExisted: false };
+}
+
+/** 书架：最近导入的在前 */
+export function listBooks(): Promise<Book[]> {
+  return db.books.orderBy('addedAt').reverse().toArray();
+}
+
+/** 按需读取单章（连续滚动阅读时，一次只读需要的几章） */
+export function getChapter(bookId: string, index: number): Promise<Chapter | undefined> {
+  return db.chapters.where('[bookId+index]').equals([bookId, index]).first();
+}
+
+/** 删除一本书及其章节、阅读进度 */
+export async function deleteBook(bookId: string): Promise<void> {
+  await db.transaction('rw', db.books, db.chapters, db.progress, async () => {
+    await db.books.delete(bookId);
+    await db.chapters.where('bookId').equals(bookId).delete();
+    await db.progress.delete(bookId);
+  });
+}
