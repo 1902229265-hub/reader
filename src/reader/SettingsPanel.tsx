@@ -6,6 +6,7 @@ import {
   SETTING_DEEPSEEK_API_KEY,
   SETTING_DEEPSEEK_BASE_URL,
 } from '../translate/deepseek';
+import { resetTranslator } from '../translate/translator';
 import { THEMES, useReaderSettings } from './useReaderSettings';
 import type { FontKey, ThemeKey } from './useReaderSettings';
 
@@ -67,10 +68,12 @@ export default function SettingsPanel() {
 
   function saveApiKey() {
     void setSetting(SETTING_DEEPSEEK_API_KEY, apiKey.trim());
+    resetTranslator();
   }
 
   function saveBaseUrl() {
     void setSetting(SETTING_DEEPSEEK_BASE_URL, baseUrl.trim());
+    resetTranslator();
   }
 
   async function onTestConnection() {
@@ -78,6 +81,7 @@ export default function SettingsPanel() {
     const trimmedBaseUrl = baseUrl.trim();
     void setSetting(SETTING_DEEPSEEK_API_KEY, trimmedKey);
     void setSetting(SETTING_DEEPSEEK_BASE_URL, trimmedBaseUrl);
+    resetTranslator();
 
     setTesting(true);
     setTestResult(null);

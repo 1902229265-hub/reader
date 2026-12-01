@@ -16,7 +16,18 @@ export interface ChatCompletionOptions {
   model?: string;
   temperature?: number;
   maxTokens?: number;
+  responseFormat?: { type: 'json_object' | 'text' };
   signal?: AbortSignal;
+}
+
+export class DeepSeekHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'DeepSeekHttpError';
+    this.status = status;
+  }
 }
 
 interface ChatCompletionResponse {
@@ -61,6 +72,9 @@ export async function chatCompletion(options: ChatCompletionOptions): Promise<st
   if (options.maxTokens !== undefined) {
     body.max_tokens = options.maxTokens;
   }
+  if (options.responseFormat !== undefined) {
+    body.response_format = options.responseFormat;
+  }
 
   const response = await fetch(endpoint, {
     method: 'POST',
@@ -92,7 +106,10 @@ export async function chatCompletion(options: ChatCompletionOptions): Promise<st
     }
     const safeDetail = redactSecret(detail, apiKey);
     const statusText = `${response.status}${response.statusText ? ` ${response.statusText}` : ''}`;
-    throw new Error(safeDetail ? `HTTP ${statusText}: ${safeDetail}` : `HTTP ${statusText}`);
+    throw new DeepSeekHttpError(
+      response.status,
+      safeDetail ? `HTTP ${statusText}: ${safeDetail}` : `HTTP ${statusText}`,
+    );
   }
 
   const data = (await response.json()) as ChatCompletionResponse;
