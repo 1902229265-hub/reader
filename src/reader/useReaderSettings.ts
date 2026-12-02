@@ -29,6 +29,7 @@ interface SettingsValues {
   pageWidth: number; // px，仅电脑上有明显效果
   theme: ThemeKey;
   translationMode: TranslationMode;
+  annotateEnabled: boolean;
   vocabLevel: VocabLevel;
   vocabFreqThreshold: number; // 自定义词频排名阈值
 }
@@ -48,6 +49,7 @@ export const useReaderSettings = create<ReaderSettings>()(
       pageWidth: 720,
       theme: 'sepia',
       translationMode: 'off',
+      annotateEnabled: false,
       vocabLevel: 'cet4',
       vocabFreqThreshold: 5000,
       update: (patch) => set(patch),

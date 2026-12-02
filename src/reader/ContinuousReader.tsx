@@ -28,6 +28,15 @@ import {
   retryParagraphTranslation,
   useParagraphTranslation,
 } from '../translate/useTranslation';
+import {
+  abortParagraphAnnotation,
+  cancelActiveAnnotations,
+  clearAnnotationsForOtherConfigs,
+  requestParagraphAnnotation,
+  resetAnnotationSession,
+  subscribeAnnotationsInvalidated,
+  useParagraphAnnotation,
+} from '../vocab/useAnnotation';
 import SettingsPanel from './SettingsPanel';
 import { FONT_STACKS, THEMES, useReaderSettings } from './useReaderSettings';
 import type { TranslationMode } from './useReaderSettings';
@@ -74,7 +83,11 @@ const ParagraphView = memo(function ParagraphView({
 }) {
   const ctx = useContext(ReaderTranslationContext);
   const mode = useReaderSettings((s) => s.translationMode);
+  const annotateEnabled = useReaderSettings((s) => s.annotateEnabled);
+  const vocabLevel = useReaderSettings((s) => s.vocabLevel);
+  const vocabFreqThreshold = useReaderSettings((s) => s.vocabFreqThreshold);
   const trans = useParagraphTranslation(paragraph.hash);
+  const ann = useParagraphAnnotation(paragraph.hash, vocabLevel, vocabFreqThreshold);
 
   const elRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(false);
@@ -89,20 +102,24 @@ const ParagraphView = memo(function ParagraphView({
     [ctx, paragraph],
   );
 
-  // 首次挂载不触发补偿；仅当该段译文状态变化导致高度变化时按锚点补偿滚动位置
+  // 首次挂载不触发补偿；仅当该段译文或生词标注变化导致高度变化时按锚点补偿滚动位置
   useLayoutEffect(() => {
     if (!mountedRef.current) {
       mountedRef.current = true;
       return;
     }
     ctx?.restoreAnchor();
-  }, [trans, ctx]);
+  }, [trans, ann, ctx]);
 
   const isOnlyTrans = mode === 'translation';
   const hasDone = trans.status === 'done';
   const showOrig = mode === 'off' || mode === 'bilingual' || !hasDone;
   const showTrans = mode !== 'off' && trans.status !== 'skipped' && trans.status !== 'idle';
   const headingClass = hasDone ? getHeadingClass(paragraph.html) : '';
+  const origHtml =
+    annotateEnabled && !isOnlyTrans && ann.status === 'done' && ann.html
+      ? ann.html
+      : paragraph.html;
 
   return (
     <div
@@ -114,8 +131,8 @@ const ParagraphView = memo(function ParagraphView({
       {showOrig && (
         <div
           className="para-orig"
-          // paragraph.html 在导入时已经过 DOMPurify 清洗
-          dangerouslySetInnerHTML={{ __html: paragraph.html }}
+          // paragraph.html 在导入时已经过 DOMPurify 清洗；ann.html 由可信 DOM API 纯文本构造
+          dangerouslySetInnerHTML={{ __html: origHtml }}
         />
       )}
       {showTrans && trans.status === 'done' && (
@@ -194,6 +211,7 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const [translatorStatus, setTranslatorStatus] = useState<TranslatorStatus>(() =>
     getTranslatorStatus(),
   );
+  const [annotationEpoch, setAnnotationEpoch] = useState(0);
 
   const genRef = useRef(0); // 每次「重新打开」自增，丢弃过期的异步结果
   const loadingRef = useRef(false);
@@ -203,6 +221,9 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const anchorRef = useRef<{ pid: string; offsetTop: number } | null>(null);
   const anchorRafRef = useRef<number | null>(null);
   const prevModeRef = useRef<TranslationMode>(settings.translationMode);
+  const prevAnnotateConfigRef = useRef(
+    `${settings.annotateEnabled}:${settings.vocabLevel}:${settings.vocabFreqThreshold}`,
+  );
 
   // 共享段落观察器状态（不随 chapters 重建）
   const paraElementsRef = useRef<Map<HTMLElement, Paragraph>>(new Map());
@@ -264,13 +285,18 @@ export default function ContinuousReader({ book, onClose }: Props) {
     };
   }, []);
 
-  // 离开书籍（卸载组件）时取消所有未完成翻译并清理状态
+  // 离开书籍（卸载组件）时取消所有未完成翻译与生词注释并清理状态
   useEffect(() => {
+    const unsubInvalidated = subscribeAnnotationsInvalidated(() => {
+      setAnnotationEpoch((v) => v + 1);
+    });
     return () => {
+      unsubInvalidated();
       if (anchorRafRef.current !== null) {
         window.cancelAnimationFrame(anchorRafRef.current);
       }
       resetTranslationSession();
+      resetAnnotationSession();
     };
   }, []);
 
@@ -371,12 +397,19 @@ export default function ContinuousReader({ book, onClose }: Props) {
     }
   }, [chapters, captureAnchor]);
 
-  /* ---------- 切换显示模式后，一次性按锚点恢复滚动位置 ---------- */
+  /* ---------- 切换显示模式或生词标注设置后，一次性按锚点恢复滚动位置 ---------- */
   useLayoutEffect(() => {
     if (prevModeRef.current === settings.translationMode) return;
     prevModeRef.current = settings.translationMode;
     restoreAnchor();
   }, [settings.translationMode, restoreAnchor]);
+
+  useLayoutEffect(() => {
+    const nextKey = `${settings.annotateEnabled}:${settings.vocabLevel}:${settings.vocabFreqThreshold}`;
+    if (prevAnnotateConfigRef.current === nextKey) return;
+    prevAnnotateConfigRef.current = nextKey;
+    restoreAnchor();
+  }, [settings.annotateEnabled, settings.vocabLevel, settings.vocabFreqThreshold, restoreAnchor]);
 
   /* ---------- 上下哨兵：接近边缘就加载相邻章节 ---------- */
   useEffect(() => {
@@ -426,6 +459,11 @@ export default function ContinuousReader({ book, onClose }: Props) {
 
   const canTranslate =
     settings.translationMode !== 'off' && hasApiKey === true && translatorStatus.state === 'ok';
+  const canAnnotate =
+    settings.annotateEnabled &&
+    settings.translationMode !== 'translation' &&
+    hasApiKey === true &&
+    translatorStatus.state === 'ok';
 
   useEffect(() => {
     if (settings.translationMode === 'off') {
@@ -434,12 +472,24 @@ export default function ContinuousReader({ book, onClose }: Props) {
   }, [settings.translationMode]);
 
   useEffect(() => {
-    if (!ready || !canTranslate) return;
+    if (!settings.annotateEnabled || settings.translationMode === 'translation') {
+      cancelActiveAnnotations();
+    }
+  }, [settings.annotateEnabled, settings.translationMode]);
+
+  useEffect(() => {
+    clearAnnotationsForOtherConfigs(settings.vocabLevel, settings.vocabFreqThreshold);
+  }, [settings.vocabLevel, settings.vocabFreqThreshold]);
+
+  useEffect(() => {
+    if (!ready || (!canTranslate && !canAnnotate)) return;
     const root = scrollRef.current;
     if (!root) return;
 
     const timers = visibleTimersRef.current;
     const elements = paraElementsRef.current;
+    const vocabLevel = settings.vocabLevel;
+    const vocabFreqThreshold = settings.vocabFreqThreshold;
 
     const clearDwellTimer = (hash: string) => {
       const id = timers.get(hash);
@@ -459,7 +509,12 @@ export default function ContinuousReader({ book, onClose }: Props) {
             if (!timers.has(p.hash)) {
               const id = window.setTimeout(() => {
                 timers.delete(p.hash);
-                requestParagraphTranslation(p, 'high');
+                if (canTranslate) {
+                  requestParagraphTranslation(p, 'high');
+                }
+                if (canAnnotate) {
+                  requestParagraphAnnotation(p, 'high', vocabLevel, vocabFreqThreshold);
+                }
               }, VISIBLE_DWELL_MS);
               timers.set(p.hash, id);
             }
@@ -478,10 +533,20 @@ export default function ContinuousReader({ book, onClose }: Props) {
           const p = elements.get(entry.target as HTMLElement);
           if (!p) continue;
           if (entry.isIntersecting) {
-            requestParagraphTranslation(p, 'low');
+            if (canTranslate) {
+              requestParagraphTranslation(p, 'low');
+            }
+            if (canAnnotate) {
+              requestParagraphAnnotation(p, 'low', vocabLevel, vocabFreqThreshold);
+            }
           } else {
             clearDwellTimer(p.hash);
-            abortParagraphTranslation(p.hash);
+            if (canTranslate) {
+              abortParagraphTranslation(p.hash);
+            }
+            if (canAnnotate) {
+              abortParagraphAnnotation(p.hash, vocabLevel, vocabFreqThreshold);
+            }
           }
         }
       },
@@ -506,7 +571,14 @@ export default function ContinuousReader({ book, onClose }: Props) {
       }
       timers.clear();
     };
-  }, [ready, canTranslate]);
+  }, [
+    ready,
+    canTranslate,
+    canAnnotate,
+    settings.vocabLevel,
+    settings.vocabFreqThreshold,
+    annotationEpoch,
+  ]);
 
   /* ---------- 阅读进度与滚动锚点记录 ---------- */
   const saveProgress = useCallback(() => {
@@ -546,6 +618,11 @@ export default function ContinuousReader({ book, onClose }: Props) {
     settings.update({ translationMode: next });
   };
 
+  const toggleAnnotate = () => {
+    captureAnchor();
+    settings.update({ annotateEnabled: !settings.annotateEnabled });
+  };
+
   const translationContextValue = useMemo<ReaderTranslationContextValue>(
     () => ({ registerParagraph, restoreAnchor }),
     [registerParagraph, restoreAnchor],
@@ -566,9 +643,9 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const lastLoaded = chapters[chapters.length - 1];
   const atEnd = !!lastLoaded && lastLoaded.index === total - 1;
 
-  const showNoKeyBanner = settings.translationMode !== 'off' && hasApiKey === false;
-  const showBlockedBanner =
-    settings.translationMode !== 'off' && !showNoKeyBanner && translatorStatus.state === 'blocked';
+  const needsAi = settings.translationMode !== 'off' || settings.annotateEnabled;
+  const showNoKeyBanner = needsAi && hasApiKey === false;
+  const showBlockedBanner = needsAi && !showNoKeyBanner && translatorStatus.state === 'blocked';
 
   return (
     <ReaderTranslationContext.Provider value={translationContextValue}>
@@ -578,6 +655,14 @@ export default function ContinuousReader({ book, onClose }: Props) {
             ← 书架
           </button>
           <div className="title">{book.title}</div>
+          <button
+            type="button"
+            className={settings.annotateEnabled ? 'active' : undefined}
+            onClick={toggleAnnotate}
+            title="开启或关闭生词注释"
+          >
+            生词
+          </button>
           <button
             type="button"
             onClick={cycleTranslationMode}

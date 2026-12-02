@@ -249,6 +249,26 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
         <div className="settings-section-title">生词</div>
 
         <div className="row">
+          <label className="wide">生词注释</label>
+          <div className="mode-group">
+            <button
+              type="button"
+              className={`mode-btn${!s.annotateEnabled ? ' active' : ''}`}
+              onClick={() => s.update({ annotateEnabled: false })}
+            >
+              关闭
+            </button>
+            <button
+              type="button"
+              className={`mode-btn${s.annotateEnabled ? ' active' : ''}`}
+              onClick={() => s.update({ annotateEnabled: true })}
+            >
+              开启
+            </button>
+          </div>
+        </div>
+
+        <div className="row">
           <label className="wide" htmlFor="vocab-level-select">
             英语水平
           </label>

@@ -38,6 +38,12 @@
   cursor: pointer;
 }
 
+.reader-bar button.active {
+  border-color: #3b82f6;
+  background: color-mix(in srgb, #3b82f6 16%, transparent);
+  font-weight: 600;
+}
+
 /* overflow-anchor: none —— 关闭浏览器自带的滚动锚定，前插章节时的位置补偿由代码统一负责 */
 .reader-scroll {
   flex: 1;
@@ -154,6 +160,22 @@
 .para-orig td {
   border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent);
   padding: 0.3em 0.6em;
+}
+
+/* ---- 生词行间注释（ruby） ---- */
+ruby.vocab-ruby {
+  ruby-position: over;
+  ruby-align: center;
+}
+
+rt.vocab-rt {
+  font-size: 0.58em;
+  line-height: 1.15;
+  font-weight: 400;
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  color: color-mix(in srgb, var(--fg) 58%, transparent);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 /* ---- 译文区域 ---- */

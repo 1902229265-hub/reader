@@ -6,6 +6,11 @@ import {
   type GlossResult,
 } from './glossary';
 import {
+  buildAnnotatedHtml,
+  extractDomText,
+  extractParagraphTargets,
+} from './htmlAnnotate';
+import {
   addWord,
   getKnownLemmas,
   listVocab,
@@ -130,10 +135,43 @@ export async function runDevGlossTest(
   return results;
 }
 
+export async function runDevAnnotateHtmlTest(
+  html: string,
+  level: VocabLevel = 'cet4',
+  glossMap?: Record<string, string>,
+): Promise<string> {
+  const wordlist = await loadWordlist();
+  const known = await getKnownLemmas();
+  const parsed = extractDomText(html);
+  const targets = extractParagraphTargets(parsed, level, known, wordlist);
+
+  const glosses = targets.map((t) => {
+    const manual = glossMap?.[t.lemma] ?? glossMap?.[t.surface.toLowerCase()];
+    if (manual !== undefined) {
+      return { meaning: manual, skip: manual.trim() === '' };
+    }
+    return { meaning: `释:${t.lemma}`, skip: false };
+  });
+
+  const annotated = buildAnnotatedHtml(parsed, targets, glosses) ?? html;
+  console.log('[devAnnotateHtml] fullText:', JSON.stringify(parsed.fullText));
+  console.table(
+    targets.map((t, i) => ({
+      surface: t.surface,
+      lemma: t.lemma,
+      meaning: glosses[i].meaning,
+      sentence: t.sentence,
+    })),
+  );
+  console.log('[devAnnotateHtml] output HTML:', annotated);
+  return annotated;
+}
+
 declare global {
   interface Window {
     __testVocab?: typeof runDevVocabTest;
     __testGloss?: typeof runDevGlossTest;
+    __testAnnotateHtml?: typeof runDevAnnotateHtmlTest;
     __vocab?: {
       addWord: typeof addWord;
       setMastered: typeof setMastered;
@@ -148,6 +186,7 @@ declare global {
 
 window.__testVocab = runDevVocabTest;
 window.__testGloss = runDevGlossTest;
+window.__testAnnotateHtml = runDevAnnotateHtmlTest;
 window.__vocab = {
   addWord,
   setMastered,
