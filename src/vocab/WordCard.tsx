@@ -167,6 +167,8 @@ export default function WordCard({ bookId }: WordCardProps) {
         pos: card.word.pos || undefined,
         definition: card.word.meaning,
         contextSentence: card.word.sentence,
+        wordStartInSentence: card.word.wordStartInSentence,
+        wordEndInSentence: card.word.wordEndInSentence,
         bookId,
       });
       // 加入后保持卡片打开，按钮切换为「已加入」

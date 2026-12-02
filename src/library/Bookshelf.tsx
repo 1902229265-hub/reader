@@ -2,17 +2,22 @@ import { useCallback, useEffect, useState } from 'react';
 import type { ChangeEvent } from 'react';
 import { deleteBook, importBookFile, listBooks } from '../core/library';
 import type { Book } from '../core/types';
+import { countSavedVocab } from '../vocab/vocabStore';
 
 interface Props {
   onOpen: (book: Book) => void;
+  onOpenVocab: () => void;
 }
 
-export default function Bookshelf({ onOpen }: Props) {
+export default function Bookshelf({ onOpen, onOpenVocab }: Props) {
   const [books, setBooks] = useState<Book[]>([]);
+  const [vocabCount, setVocabCount] = useState<number>(0);
   const [msg, setMsg] = useState('');
 
   const refresh = useCallback(async () => {
-    setBooks(await listBooks());
+    const [list, count] = await Promise.all([listBooks(), countSavedVocab()]);
+    setBooks(list);
+    setVocabCount(count);
   }, []);
 
   useEffect(() => {
@@ -51,6 +56,9 @@ export default function Bookshelf({ onOpen }: Props) {
           导入书籍（EPUB）
           <input type="file" accept=".epub" multiple hidden onChange={onPick} />
         </label>
+        <button type="button" className="btn" onClick={onOpenVocab}>
+          生词本（{vocabCount}）
+        </button>
         <span className="shelf-msg">{msg}</span>
       </div>
 

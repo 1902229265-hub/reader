@@ -3,17 +3,38 @@ import { requestPersistentStorage } from './core/db';
 import type { Book } from './core/types';
 import Bookshelf from './library/Bookshelf';
 import ContinuousReader from './reader/ContinuousReader';
+import VocabBook from './vocab/VocabBook';
+
+type AppView =
+  | { name: 'shelf' }
+  | { name: 'vocab' }
+  | { name: 'reader'; book: Book };
 
 export default function App() {
-  const [current, setCurrent] = useState<Book | null>(null);
+  const [view, setView] = useState<AppView>({ name: 'shelf' });
 
   useEffect(() => {
     void requestPersistentStorage();
   }, []);
 
-  return current ? (
-    <ContinuousReader key={current.id} book={current} onClose={() => setCurrent(null)} />
-  ) : (
-    <Bookshelf onOpen={setCurrent} />
+  if (view.name === 'reader') {
+    return (
+      <ContinuousReader
+        key={view.book.id}
+        book={view.book}
+        onClose={() => setView({ name: 'shelf' })}
+      />
+    );
+  }
+
+  if (view.name === 'vocab') {
+    return <VocabBook onBack={() => setView({ name: 'shelf' })} />;
+  }
+
+  return (
+    <Bookshelf
+      onOpen={(book) => setView({ name: 'reader', book })}
+      onOpenVocab={() => setView({ name: 'vocab' })}
+    />
   );
 }

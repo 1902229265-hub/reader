@@ -48,6 +48,8 @@ export interface VocabEntry {
   pos?: string;
   definition: string;
   contextSentence?: string;
+  wordStartInSentence?: number;
+  wordEndInSentence?: number;
   bookId?: string;
   saved?: boolean; // 只有用户主动加入生词本时为 true
   mastered: boolean;
