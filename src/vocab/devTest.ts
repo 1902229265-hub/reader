@@ -1,11 +1,27 @@
 import { findUnknownWords, type UnknownWord, type VocabLevel } from './annotate';
+import {
+  cancelAllGlosses,
+  extractWordContexts,
+  requestGlosses,
+  type GlossResult,
+} from './glossary';
+import {
+  addWord,
+  getKnownLemmas,
+  listVocab,
+  removeWord,
+  setMastered,
+} from './vocabStore';
 import { loadWordlist } from './wordlist';
 
-const DEFAULT_SAMPLE_TEXT =
+const DEFAULT_VOCAB_TEXT =
   "Ephemeral phenomena don't always leave obvious traces, and Alice’s café notes mention model.fit, camelCase, NASA, well-known heuristics, and serendipitous discoveries.";
 
+const DEFAULT_GLOSS_TEXT =
+  'He sat quietly by the river bank watching the ephemeral mist. Dr. Smith noted that the central bank adopted an unconventional monetary policy, e.g. quantitative easing.';
+
 export async function runDevVocabTest(
-  text = DEFAULT_SAMPLE_TEXT,
+  text = DEFAULT_VOCAB_TEXT,
   level: VocabLevel = 'cet4',
   knownWords: string[] = [],
   customFreqThreshold = 5000,
@@ -26,10 +42,118 @@ export async function runDevVocabTest(
   return unknowns;
 }
 
+export async function runDevGlossTest(
+  text = DEFAULT_GLOSS_TEXT,
+  level: VocabLevel = 'cet4',
+): Promise<GlossResult[]> {
+  const wordlist = await loadWordlist();
+  const known = await getKnownLemmas();
+  const unknowns = findUnknownWords(text, level, known, wordlist);
+  const contexts = extractWordContexts(text, unknowns);
+
+  console.log(`[devGloss] 筛出 ${contexts.length} 个生词，开始请求语境释义…`);
+  const t0 = performance.now();
+  const results = await requestGlosses(
+    contexts.map((c) => ({ surface: c.surface, lemma: c.lemma, sentence: c.sentence })),
+    { priority: 'high' },
+  );
+  const ms = Math.round(performance.now() - t0);
+
+  console.log(`[devGloss] 首次请求完成（${ms} ms）：`);
+  console.table(
+    contexts.map((c, i) => ({
+      surface: c.surface,
+      lemma: results[i].lemma,
+      pos: results[i].pos,
+      meaning: results[i].meaning,
+      skip: results[i].skip,
+      sentence: c.sentence,
+    })),
+  );
+
+  // 演示同一个词在两个不同语境句子里的不同释义
+  const polysemyInputs = [
+    {
+      surface: 'bank',
+      lemma: 'bank',
+      sentence: 'He sat quietly by the river bank watching the water flow.',
+    },
+    {
+      surface: 'bank',
+      lemma: 'bank',
+      sentence: 'The central bank raised interest rates to curb inflation.',
+    },
+  ];
+  const polysemy = await requestGlosses(polysemyInputs, { priority: 'high' });
+  console.log('[devGloss] 同词不同句语境释义对比（bank）：');
+  console.table(
+    polysemyInputs.map((inp, i) => ({
+      lemma: polysemy[i].lemma,
+      pos: polysemy[i].pos,
+      meaning: polysemy[i].meaning,
+      sentence: inp.sentence,
+    })),
+  );
+
+  // 验证第二次调用直接命中 IndexedDB 缓存（Network 面板应无新请求）
+  const tCache = performance.now();
+  await requestGlosses(polysemyInputs, { priority: 'high' });
+  console.log(`[devGloss] 二次调用同批词耗时 ${Math.round(performance.now() - tCache)} ms（应命中缓存、无网络请求）`);
+
+  // 演示生词本数据层操作（结束后自动清理演示词条）
+  const demoSavedWord = '__demo_ephemeral';
+  const demoUnsavedMastered = '__demo_mastered_only';
+  try {
+    await addWord({
+      lemma: demoSavedWord,
+      pos: 'adj.',
+      definition: '短暂的；转瞬即逝的',
+      contextSentence: 'He sat quietly by the river bank watching the ephemeral mist.',
+      bookId: 'demo-book',
+    });
+    await setMastered(demoSavedWord, true);
+    await setMastered(demoUnsavedMastered, true);
+
+    const savedList = await listVocab();
+    const knownAfter = await getKnownLemmas();
+    console.log('[devGloss] 生词本验证：', {
+      listVocabContainsSaved: savedList.some((v) => v.word === demoSavedWord),
+      listVocabExcludesUnsavedMastered: !savedList.some((v) => v.word === demoUnsavedMastered),
+      knownLemmasHasBoth:
+        knownAfter.has(demoSavedWord) && knownAfter.has(demoUnsavedMastered),
+    });
+  } finally {
+    await removeWord(demoSavedWord);
+    await removeWord(demoUnsavedMastered);
+  }
+
+  return results;
+}
+
 declare global {
   interface Window {
     __testVocab?: typeof runDevVocabTest;
+    __testGloss?: typeof runDevGlossTest;
+    __vocab?: {
+      addWord: typeof addWord;
+      setMastered: typeof setMastered;
+      getKnownLemmas: typeof getKnownLemmas;
+      listVocab: typeof listVocab;
+      removeWord: typeof removeWord;
+      requestGlosses: typeof requestGlosses;
+      cancelAllGlosses: typeof cancelAllGlosses;
+    };
   }
 }
 
 window.__testVocab = runDevVocabTest;
+window.__testGloss = runDevGlossTest;
+window.__vocab = {
+  addWord,
+  setMastered,
+  getKnownLemmas,
+  listVocab,
+  removeWord,
+  requestGlosses,
+  cancelAllGlosses,
+};

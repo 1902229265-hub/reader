@@ -103,7 +103,7 @@ export function resetTranslator(): void {
   notifyStatus();
 }
 
-function tripBreaker(statusCode: number, reason: string): void {
+export function tripBreaker(statusCode: number, reason: string): void {
   currentStatus = { state: 'blocked', reason, statusCode };
   notifyStatus();
 

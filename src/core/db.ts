@@ -2,6 +2,7 @@ import Dexie, { type EntityTable, type Table } from 'dexie';
 import type {
   Book,
   Chapter,
+  GlossRecord,
   Progress,
   SettingEntry,
   TranslationRecord,
@@ -15,6 +16,7 @@ export class ReaderDB extends Dexie {
   translations!: Table<TranslationRecord, [string, string, string]>;
   vocab!: EntityTable<VocabEntry, 'word'>;
   settings!: EntityTable<SettingEntry, 'key'>;
+  glosses!: Table<GlossRecord, [string, string, string, string]>;
 
   constructor() {
     super('bilingual-reader-db');
@@ -26,6 +28,16 @@ export class ReaderDB extends Dexie {
       translations: '[paragraphHash+targetLang+model], paragraphHash',
       vocab: 'word, mastered, addedAt',
       settings: 'key',
+    });
+
+    this.version(2).stores({
+      books: 'id, addedAt',
+      chapters: 'id, bookId, [bookId+index]',
+      progress: 'bookId, updatedAt',
+      translations: '[paragraphHash+targetLang+model], paragraphHash',
+      vocab: 'word, mastered, addedAt',
+      settings: 'key',
+      glosses: '[lemma+sentenceHash+model+targetLang], lemma',
     });
   }
 }

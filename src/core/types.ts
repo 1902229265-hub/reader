@@ -45,12 +45,25 @@ export interface TranslationRecord {
 export interface VocabEntry {
   word: string; // 规范化词形（小写），主键
   lemma?: string;
+  pos?: string;
   definition: string;
   contextSentence?: string;
   bookId?: string;
+  saved?: boolean; // 只有用户主动加入生词本时为 true
   mastered: boolean;
   addedAt: number;
   updatedAt: number;
+}
+
+export interface GlossRecord {
+  lemma: string; // 小写原形
+  sentenceHash: string; // 所在句子的哈希
+  model: string;
+  targetLang: string;
+  pos: string; // 词性（纯文本）
+  meaning: string; // 简明中文释义（纯文本，空串表示无需注释）
+  skip: boolean; // true 表示模型明确返回空 meaning，无需注释
+  createdAt: number;
 }
 
 export interface SettingEntry<T = unknown> {

@@ -110,6 +110,10 @@
 
 .para-orig a {
   color: inherit;
+  text-decoration: none;
+}
+
+.para-orig a[href] {
   text-decoration: underline;
 }
 
