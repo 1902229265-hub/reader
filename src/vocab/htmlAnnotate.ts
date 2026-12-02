@@ -61,6 +61,21 @@ export interface AnnotateTarget extends WordContext {
   localEnd: number;
 }
 
+export interface AnnotatedWordInfo {
+  lemma: string;
+  surface: string;
+  pos: string;
+  meaning: string;
+  sentence: string;
+  wordStartInSentence: number;
+  wordEndInSentence: number;
+}
+
+export interface AnnotatedParagraphResult {
+  html: string;
+  words: Map<string, AnnotatedWordInfo>;
+}
+
 /**
  * 将已清洗的段落 HTML 解析为内存 DOM，遍历有效文本节点拼出 fullText 并记录各文本节点偏移：
  * - 跳过 <code>、<pre>、<a>、<ruby> 等子树
@@ -212,18 +227,19 @@ export function extractParagraphTargets(
 }
 
 /**
- * 将释义结果写入内存 DOM 文本节点，包裹 <ruby class="vocab-ruby">word<rt class="vocab-rt">释义</rt></ruby>，
- * 返回带标注的 HTML 字符串。若无任何有效释义，返回 null。
+ * 将释义结果写入内存 DOM 文本节点，包裹 <ruby class="vocab-ruby" data-lemma="...">word<rt class="vocab-rt">释义</rt></ruby>，
+ * 返回带标注的 HTML 字符串及按 lemma 索引的词详情表。若无任何有效释义，返回 null。
  * 释义严格通过 textContent 纯文本写入，自动转义，绝不当 HTML 解析。
  */
 export function buildAnnotatedHtml(
   parsed: ExtractedDomText,
   targets: AnnotateTarget[],
-  glosses: Array<Pick<GlossResult, 'meaning' | 'skip'> | null | undefined>,
-): string | null {
+  glosses: Array<Pick<GlossResult, 'pos' | 'meaning' | 'skip'> | null | undefined>,
+): AnnotatedParagraphResult | null {
   if (targets.length === 0) return null;
 
   const bySpan = new Map<number, Array<{ target: AnnotateTarget; meaning: string }>>();
+  const words = new Map<string, AnnotatedWordInfo>();
 
   for (let i = 0; i < targets.length; i++) {
     const g = glosses[i];
@@ -238,6 +254,15 @@ export function buildAnnotatedHtml(
       bySpan.set(target.spanIndex, list);
     }
     list.push({ target, meaning });
+    words.set(target.lemma, {
+      lemma: target.lemma,
+      surface: target.surface,
+      pos: g.pos.trim(),
+      meaning,
+      sentence: target.sentence,
+      wordStartInSentence: target.wordStartInSentence,
+      wordEndInSentence: target.wordEndInSentence,
+    });
   }
 
   if (bySpan.size === 0) return null;
@@ -265,6 +290,7 @@ export function buildAnnotatedHtml(
 
       const ruby = doc.createElement('ruby');
       ruby.className = 'vocab-ruby';
+      ruby.setAttribute('data-lemma', target.lemma);
       ruby.appendChild(doc.createTextNode(rawText.slice(target.localStart, target.localEnd)));
 
       const rt = doc.createElement('rt');
@@ -283,5 +309,8 @@ export function buildAnnotatedHtml(
     parent.replaceChild(frag, textNode);
   }
 
-  return doc.body.innerHTML;
+  return {
+    html: doc.body.innerHTML,
+    words,
+  };
 }

@@ -166,6 +166,14 @@
 ruby.vocab-ruby {
   ruby-position: over;
   ruby-align: center;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  ruby.vocab-ruby:hover {
+    background: color-mix(in srgb, var(--fg) 10%, transparent);
+  }
 }
 
 rt.vocab-rt {
@@ -176,6 +184,153 @@ rt.vocab-rt {
   color: color-mix(in srgb, var(--fg) 58%, transparent);
   user-select: none;
   -webkit-user-select: none;
+}
+
+/* ---- 点击生词卡片与底部撤销提示 ---- */
+.word-card-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 19;
+}
+
+.word-card {
+  position: fixed;
+  z-index: 20;
+  width: 320px;
+  max-width: calc(100vw - 24px);
+  padding: 14px 16px;
+  border-radius: 10px;
+  border: 1px solid color-mix(in srgb, var(--fg) 20%, transparent);
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.word-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.word-card-title {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.word-card-surface {
+  font-size: 18px;
+  font-weight: 700;
+}
+
+.word-card-lemma {
+  font-size: 13px;
+  opacity: 0.65;
+}
+
+.word-card-pos {
+  font-size: 12px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--fg) 10%, transparent);
+  opacity: 0.85;
+}
+
+.word-card-close {
+  flex: none;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: 20px;
+  line-height: 1;
+  padding: 2px 6px;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.word-card-meaning {
+  margin-top: 8px;
+  font-size: 15px;
+  font-weight: 500;
+}
+
+.word-card-sentence {
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  font-size: 13px;
+  line-height: 1.55;
+  max-height: 140px;
+  overflow-y: auto;
+  overflow-wrap: break-word;
+}
+
+.word-card-hl {
+  background: color-mix(in srgb, #f59e0b 32%, transparent);
+  color: inherit;
+  padding: 0 2px;
+  border-radius: 3px;
+  font-weight: 600;
+}
+
+.word-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.word-card-btn {
+  padding: 6px 12px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.word-card-btn.done,
+.word-card-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.vocab-toast {
+  position: fixed;
+  z-index: 25;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 9px 14px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--fg) 22%, transparent);
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.25);
+  font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  font-size: 13px;
+}
+
+.vocab-toast-undo {
+  border: 0;
+  background: transparent;
+  color: #3b82f6;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 0 2px;
 }
 
 /* ---- 译文区域 ---- */
@@ -469,12 +624,14 @@ rt.vocab-rt {
 
 @media (max-width: 700px) {
   .panel,
-  .panel.toc {
+  .panel.toc,
+  .word-card {
     top: auto;
     left: 0;
     right: 0;
     bottom: 0;
     width: auto;
+    max-width: none;
     max-height: 65vh;
     border-radius: 14px 14px 0 0;
   }

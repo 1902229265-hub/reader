@@ -148,12 +148,13 @@ export async function runDevAnnotateHtmlTest(
   const glosses = targets.map((t) => {
     const manual = glossMap?.[t.lemma] ?? glossMap?.[t.surface.toLowerCase()];
     if (manual !== undefined) {
-      return { meaning: manual, skip: manual.trim() === '' };
+      return { pos: '', meaning: manual, skip: manual.trim() === '' };
     }
-    return { meaning: `释:${t.lemma}`, skip: false };
+    return { pos: '', meaning: `释:${t.lemma}`, skip: false };
   });
 
-  const annotated = buildAnnotatedHtml(parsed, targets, glosses) ?? html;
+  const built = buildAnnotatedHtml(parsed, targets, glosses);
+  const annotated = built?.html ?? html;
   console.log('[devAnnotateHtml] fullText:', JSON.stringify(parsed.fullText));
   console.table(
     targets.map((t, i) => ({

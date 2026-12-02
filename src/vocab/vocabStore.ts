@@ -41,13 +41,17 @@ export async function addWord(entry: AddWordInput): Promise<VocabEntry> {
   return next;
 }
 
-/** 标记或取消「已掌握」；对未加入生词本的词仅创建 saved: false 的记录 */
+/** 标记或取消「已掌握」；对未加入生词本的词仅创建 saved: false 的记录，取消时删除临时记录 */
 export async function setMastered(lemma: string, mastered: boolean): Promise<void> {
   const word = normalizeLemma(lemma);
   const now = Date.now();
   const existing = await db.vocab.get(word);
 
   if (existing) {
+    if (!mastered && existing.saved !== true) {
+      await db.vocab.delete(word);
+      return;
+    }
     await db.vocab.update(word, { mastered, updatedAt: now });
     return;
   }

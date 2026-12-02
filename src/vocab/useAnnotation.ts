@@ -19,6 +19,7 @@ import {
   buildAnnotatedHtml,
   extractDomText,
   extractParagraphTargets,
+  type AnnotatedWordInfo,
 } from './htmlAnnotate';
 import { getKnownLemmas } from './vocabStore';
 import { loadWordlist } from './wordlist';
@@ -26,11 +27,11 @@ import { loadWordlist } from './wordlist';
 export type ParagraphAnnotationState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { status: 'done'; html: string | null };
+  | { status: 'done'; html: string | null; words: ReadonlyMap<string, AnnotatedWordInfo> | null };
 
 const IDLE_STATE: ParagraphAnnotationState = { status: 'idle' };
 const LOADING_STATE: ParagraphAnnotationState = { status: 'loading' };
-const DONE_EMPTY_STATE: ParagraphAnnotationState = { status: 'done', html: null };
+const DONE_EMPTY_STATE: ParagraphAnnotationState = { status: 'done', html: null, words: null };
 
 const FAILURE_COOLDOWN_MS = 30_000;
 
@@ -151,6 +152,19 @@ export function useParagraphAnnotation(
   }, [key]);
 
   return useSyncExternalStore(subscribe, getSnapshot);
+}
+
+/** O(1) 反查某段已标注生词的详细信息（不发网络请求、不重新筛词） */
+export function getParagraphAnnotatedWord(
+  hash: string,
+  lemma: string,
+  level: VocabLevel,
+  customFreqThreshold: number,
+): AnnotatedWordInfo | null {
+  const key = makeAnnotationKey(hash, level, customFreqThreshold);
+  const st = states.get(key);
+  if (!st || st.status !== 'done' || !st.words) return null;
+  return st.words.get(lemma.toLowerCase()) ?? null;
 }
 
 export function requestParagraphAnnotation(
@@ -280,8 +294,11 @@ export function requestParagraphAnnotation(
       if (!isStillCurrent() || controller.signal.aborted) return;
 
       activeRequests.delete(key);
-      const annotatedHtml = buildAnnotatedHtml(parsed, targets, finalGlosses);
-      setState(key, annotatedHtml ? { status: 'done', html: annotatedHtml } : DONE_EMPTY_STATE);
+      const result = buildAnnotatedHtml(parsed, targets, finalGlosses);
+      setState(
+        key,
+        result ? { status: 'done', html: result.html, words: result.words } : DONE_EMPTY_STATE,
+      );
     } catch (err: unknown) {
       if (!isStillCurrent()) return;
       activeRequests.delete(key);
@@ -359,26 +376,118 @@ export function resetAnnotationSession(): void {
 }
 
 /**
- * 清除所有标注结果并刷新 getKnownLemmas 内存缓存，通知已订阅段落重新处理
- * （供后续「标记已掌握」等功能调用）。
+ * 无闪烁原地刷新已挂载段落的生词标注（供「已掌握」与「撤销」调用）：
+ * 1. 刷新 getKnownLemmas 内存缓存，清除未挂载段落的旧缓存（下次滚入视口再重算）；
+ * 2. 对当前已挂载段落保留旧 HTML 显示不清空，直接基于本地 glosses 缓存算出新 HTML 后一次性替换；
+ * 3. 在提交替换前调用 onBeforeReplace（captureAnchor），保证仅产生一次锚点补偿且 0 网络请求。
  */
-export function invalidateAnnotations(): void {
+export async function refreshMountedAnnotations(
+  mountedParagraphs: Paragraph[],
+  level: VocabLevel,
+  customFreqThreshold: number,
+  onBeforeReplace?: () => void,
+): Promise<void> {
   sessionEpoch++;
+  const myEpoch = sessionEpoch;
+
   cachedKnownLemmas = null;
   knownLemmasPromise = null;
+  cooldownUntil.clear();
 
   for (const [key, req] of Array.from(activeRequests.entries())) {
     req.controller.abort();
     activeRequests.delete(key);
   }
   cancelAllGlosses();
-  cooldownUntil.clear();
 
-  const keysToNotify = new Set<string>([...states.keys(), ...listeners.keys()]);
-  states.clear();
-  for (const key of keysToNotify) {
-    notify(key);
+  // 按 hash 去重已挂载段落，并清理所有未挂载段落的旧缓存
+  const uniqueMounted = new Map<string, Paragraph>();
+  const mountedKeys = new Set<string>();
+  for (const p of mountedParagraphs) {
+    const key = makeAnnotationKey(p.hash, level, customFreqThreshold);
+    mountedKeys.add(key);
+    if (!uniqueMounted.has(key)) {
+      uniqueMounted.set(key, p);
+    }
   }
+  for (const key of Array.from(states.keys())) {
+    if (!mountedKeys.has(key)) {
+      states.delete(key);
+    }
+  }
+
+  const [wordlist, knownLemmas] = await Promise.all([loadWordlist(), loadKnownLemmasCached()]);
+  if (myEpoch !== sessionEpoch) return;
+
+  const model = DEFAULT_DEEPSEEK_MODEL;
+  const targetLang = DEFAULT_TARGET_LANG;
+  const pendingUpdates: Array<{ key: string; next: ParagraphAnnotationState }> = [];
+
+  for (const [key, p] of uniqueMounted.entries()) {
+    const prev = states.get(key);
+    // 仅重算此前已经完成标注的已挂载段落，其余未处理的段落留待视口观察器正常触发
+    if (!prev || prev.status !== 'done') continue;
+    if (shouldSkipVocabParagraph(p.html)) continue;
+
+    const parsed = extractDomText(p.html);
+    const targets = extractParagraphTargets(
+      parsed,
+      level,
+      knownLemmas,
+      wordlist,
+      customFreqThreshold,
+    );
+
+    if (targets.length === 0) {
+      if (prev.html !== null) {
+        pendingUpdates.push({ key, next: DONE_EMPTY_STATE });
+      }
+      continue;
+    }
+
+    const cacheKeys: Array<[string, string, string, string]> = targets.map((t) => [
+      t.lemma,
+      hashSentence(t.sentence),
+      model,
+      targetLang,
+    ]);
+    const cachedRecords = await db.glosses.bulkGet(cacheKeys);
+    if (myEpoch !== sessionEpoch) return;
+
+    const glosses: Array<GlossResult | null> = cachedRecords.map((rec) =>
+      rec
+        ? { lemma: rec.lemma, pos: rec.pos, meaning: rec.meaning, skip: rec.skip }
+        : null,
+    );
+
+    const built = buildAnnotatedHtml(parsed, targets, glosses);
+    const nextHtml = built?.html ?? null;
+    if (nextHtml !== prev.html) {
+      pendingUpdates.push({
+        key,
+        next: built
+          ? { status: 'done', html: built.html, words: built.words }
+          : DONE_EMPTY_STATE,
+      });
+    }
+  }
+
+  if (myEpoch !== sessionEpoch || pendingUpdates.length === 0) return;
+
+  // 在一次性替换 DOM 前捕获最新锚点，替换后 ParagraphView 的 useLayoutEffect 统一恢复一次
+  onBeforeReplace?.();
+  for (const { key, next } of pendingUpdates) {
+    setState(key, next);
+  }
+}
+
+/**
+ * 外部通用失效入口：刷新 getKnownLemmas 内存缓存并通知阅读器就地刷新已挂载段落。
+ */
+export function invalidateAnnotations(): void {
+  cachedKnownLemmas = null;
+  knownLemmasPromise = null;
+  cooldownUntil.clear();
   for (const fn of invalidationListeners) {
     fn();
   }

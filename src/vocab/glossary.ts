@@ -39,6 +39,9 @@ export interface GlossResult {
 
 export interface WordContext extends UnknownWord {
   sentence: string;
+  /** 单词在 sentence 字符串中的起止偏移（用于精确高亮，不依赖字符串搜索） */
+  wordStartInSentence: number;
+  wordEndInSentence: number;
 }
 
 const MAX_CONCURRENCY = 1;
@@ -207,37 +210,63 @@ function clampSentenceAroundWord(
   span: SentenceSpan,
   wordStart: number,
   wordEnd: number,
-): string {
-  if (span.text.length <= MAX_SENTENCE_WINDOW) return span.text;
+): { sentence: string; wordStartInSentence: number; wordEndInSentence: number } {
+  let winStart = span.start;
+  let winEnd = span.end;
 
-  const half = Math.floor(MAX_SENTENCE_WINDOW / 2);
-  let winStart = Math.max(span.start, wordStart - half);
-  let winEnd = Math.min(span.end, wordEnd + half);
+  if (span.text.length > MAX_SENTENCE_WINDOW) {
+    const half = Math.floor(MAX_SENTENCE_WINDOW / 2);
+    winStart = Math.max(span.start, wordStart - half);
+    winEnd = Math.min(span.end, wordEnd + half);
 
-  // 尽量对齐到词边界，避免截断单词
-  if (winStart > span.start) {
-    const spaceIdx = text.indexOf(' ', winStart);
-    if (spaceIdx !== -1 && spaceIdx < wordStart) {
-      winStart = spaceIdx + 1;
+    // 尽量对齐到词边界，避免截断单词
+    if (winStart > span.start) {
+      const spaceIdx = text.indexOf(' ', winStart);
+      if (spaceIdx !== -1 && spaceIdx < wordStart) {
+        winStart = spaceIdx + 1;
+      }
+    }
+    if (winEnd < span.end) {
+      const spaceIdx = text.lastIndexOf(' ', winEnd);
+      if (spaceIdx > wordEnd) {
+        winEnd = spaceIdx;
+      }
     }
   }
-  if (winEnd < span.end) {
-    const spaceIdx = text.lastIndexOf(' ', winEnd);
-    if (spaceIdx > wordEnd) {
-      winEnd = spaceIdx;
-    }
+
+  // 去掉首尾空白并精确追踪起点偏移，确保 slice(wordStartInSentence, wordEndInSentence) === surface
+  while (winStart < winEnd && /\s/.test(text[winStart])) {
+    winStart++;
+  }
+  while (winEnd > winStart && /\s/.test(text[winEnd - 1])) {
+    winEnd--;
   }
 
-  return text.slice(winStart, winEnd).trim();
+  const sentence = text.slice(winStart, winEnd);
+  const relStart = Math.max(0, Math.min(sentence.length, wordStart - winStart));
+  const relEnd = Math.max(relStart, Math.min(sentence.length, wordEnd - winStart));
+
+  return {
+    sentence,
+    wordStartInSentence: relStart,
+    wordEndInSentence: relEnd,
+  };
 }
 
-/** 为每个筛出的生词提取它所在的那一句话 */
+/** 为每个筛出的生词提取它所在的那一句话及精确偏移 */
 export function extractWordContexts(text: string, words: UnknownWord[]): WordContext[] {
   if (words.length === 0) return [];
   const sentences = splitSentences(text);
   if (sentences.length === 0) {
-    const fallback = text.trim();
-    return words.map((w) => ({ ...w, sentence: fallback }));
+    const trimmed = text.trim();
+    const leadOffset = text.indexOf(trimmed);
+    const base = leadOffset === -1 ? 0 : leadOffset;
+    return words.map((w) => ({
+      ...w,
+      sentence: trimmed,
+      wordStartInSentence: Math.max(0, w.start - base),
+      wordEndInSentence: Math.max(0, w.end - base),
+    }));
   }
 
   return words.map((w) => {
@@ -248,9 +277,10 @@ export function extractWordContexts(text: string, words: UnknownWord[]): WordCon
         break;
       }
     }
+    const ctx = clampSentenceAroundWord(text, matched, w.start, w.end);
     return {
       ...w,
-      sentence: clampSentenceAroundWord(text, matched, w.start, w.end),
+      ...ctx,
     };
   });
 }

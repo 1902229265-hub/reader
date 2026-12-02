@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { CSSProperties } from 'react';
+import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react';
 import { db, getSetting } from '../core/db';
 import { getChapter } from '../core/library';
 import type { Book, Chapter, Paragraph } from '../core/types';
@@ -32,11 +32,14 @@ import {
   abortParagraphAnnotation,
   cancelActiveAnnotations,
   clearAnnotationsForOtherConfigs,
+  getParagraphAnnotatedWord,
+  refreshMountedAnnotations,
   requestParagraphAnnotation,
   resetAnnotationSession,
   subscribeAnnotationsInvalidated,
   useParagraphAnnotation,
 } from '../vocab/useAnnotation';
+import WordCard, { closeWordCard, openWordCard } from '../vocab/WordCard';
 import SettingsPanel from './SettingsPanel';
 import { FONT_STACKS, THEMES, useReaderSettings } from './useReaderSettings';
 import type { TranslationMode } from './useReaderSettings';
@@ -127,6 +130,7 @@ const ParagraphView = memo(function ParagraphView({
       className="para"
       data-pi={index}
       data-pid={`${chapterIndex}:${index}`}
+      data-hash={paragraph.hash}
     >
       {showOrig && (
         <div
@@ -211,7 +215,6 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const [translatorStatus, setTranslatorStatus] = useState<TranslatorStatus>(() =>
     getTranslatorStatus(),
   );
-  const [annotationEpoch, setAnnotationEpoch] = useState(0);
 
   const genRef = useRef(0); // 每次「重新打开」自增，丢弃过期的异步结果
   const loadingRef = useRef(false);
@@ -285,20 +288,28 @@ export default function ContinuousReader({ book, onClose }: Props) {
     };
   }, []);
 
-  // 离开书籍（卸载组件）时取消所有未完成翻译与生词注释并清理状态
+  // 离开书籍（卸载组件）时取消所有未完成翻译与生词注释、关闭卡片并清理状态
   useEffect(() => {
     const unsubInvalidated = subscribeAnnotationsInvalidated(() => {
-      setAnnotationEpoch((v) => v + 1);
+      const s = useReaderSettings.getState();
+      if (!s.annotateEnabled || s.translationMode === 'translation') return;
+      void refreshMountedAnnotations(
+        Array.from(paraElementsRef.current.values()),
+        s.vocabLevel,
+        s.vocabFreqThreshold,
+        captureAnchor,
+      );
     });
     return () => {
       unsubInvalidated();
+      closeWordCard();
       if (anchorRafRef.current !== null) {
         window.cancelAnimationFrame(anchorRafRef.current);
       }
       resetTranslationSession();
       resetAnnotationSession();
     };
-  }, []);
+  }, [captureAnchor]);
 
   /* ---------- 从指定位置打开（初次打开、目录跳转都走这里） ---------- */
   const openAt = useCallback(
@@ -577,7 +588,6 @@ export default function ContinuousReader({ book, onClose }: Props) {
     canAnnotate,
     settings.vocabLevel,
     settings.vocabFreqThreshold,
-    annotationEpoch,
   ]);
 
   /* ---------- 阅读进度与滚动锚点记录 ---------- */
@@ -620,7 +630,29 @@ export default function ContinuousReader({ book, onClose }: Props) {
 
   const toggleAnnotate = () => {
     captureAnchor();
+    closeWordCard();
     settings.update({ annotateEnabled: !settings.annotateEnabled });
+  };
+
+  // 事件委托：在滚动容器上只挂一个 click 监听，点击 ruby.vocab-ruby（含 rt）弹出单词卡片
+  const onScrollClick = (e: ReactMouseEvent<HTMLDivElement>) => {
+    const sel = window.getSelection();
+    if (sel && !sel.isCollapsed) return;
+
+    const target = e.target as HTMLElement | null;
+    const ruby = target?.closest<HTMLElement>('ruby.vocab-ruby');
+    if (!ruby) return;
+
+    const lemma = ruby.dataset.lemma;
+    const paraEl = ruby.closest<HTMLElement>('.para');
+    const hash = paraEl?.dataset.hash;
+    if (!lemma || !hash) return;
+
+    const s = useReaderSettings.getState();
+    const wordInfo = getParagraphAnnotatedWord(hash, lemma, s.vocabLevel, s.vocabFreqThreshold);
+    if (!wordInfo) return;
+
+    openWordCard(wordInfo, ruby.getBoundingClientRect());
   };
 
   const translationContextValue = useMemo<ReaderTranslationContextValue>(
@@ -693,7 +725,7 @@ export default function ContinuousReader({ book, onClose }: Props) {
           </div>
         )}
 
-        <div className="reader-scroll" ref={scrollRef} onScroll={onScroll}>
+        <div className="reader-scroll" ref={scrollRef} onScroll={onScroll} onClick={onScrollClick}>
           <div ref={topRef} className="sentinel" />
           <article className="reader-content">
             {!ready && chapters.length === 0 && <p className="loading">加载中…</p>}
@@ -732,6 +764,7 @@ export default function ContinuousReader({ book, onClose }: Props) {
             ))}
           </div>
         )}
+        <WordCard bookId={book.id} />
       </div>
     </ReaderTranslationContext.Provider>
   );
