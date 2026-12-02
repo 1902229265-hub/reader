@@ -287,3 +287,123 @@ body {
     margin-top: 4px;
   }
 }
+
+/* ---- 备份与恢复 ---- */
+.backup-intro {
+  font-size: 14px;
+  color: #555;
+  margin: 0 0 16px;
+  line-height: 1.55;
+}
+
+.backup-card {
+  padding: 16px;
+  margin-bottom: 14px;
+  background: #fff;
+  border: 1px solid #e3e3df;
+  border-radius: 10px;
+}
+
+.backup-card h2 {
+  font-size: 16px;
+  margin: 0 0 12px;
+}
+
+.backup-options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.backup-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 14px;
+  line-height: 1.45;
+  cursor: pointer;
+}
+
+.backup-check input {
+  margin-top: 3px;
+}
+
+.backup-note {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: #666;
+  line-height: 1.5;
+}
+
+.backup-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.btn.disabled {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
+.backup-msg {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: #444;
+  line-height: 1.5;
+}
+
+.backup-err-text {
+  margin: 10px 0 0;
+  font-size: 13px;
+  color: #c62828;
+  line-height: 1.5;
+}
+
+.backup-preview,
+.backup-result {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #f6f6f4;
+  border: 1px solid #e3e3df;
+}
+
+.backup-preview-title {
+  font-size: 14px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+
+.backup-list {
+  margin: 0 0 10px;
+  padding-left: 18px;
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.backup-missing {
+  margin: 8px 0 12px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: #fffbeb;
+  border: 1px solid #f3d79b;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.backup-confirm-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+}
+
+.backup-warn {
+  font-size: 13px;
+  color: #9a5b13;
+  line-height: 1.45;
+}

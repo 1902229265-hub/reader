@@ -7,9 +7,10 @@ import { countSavedVocab } from '../vocab/vocabStore';
 interface Props {
   onOpen: (book: Book) => void;
   onOpenVocab: () => void;
+  onOpenBackup: () => void;
 }
 
-export default function Bookshelf({ onOpen, onOpenVocab }: Props) {
+export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) {
   const [books, setBooks] = useState<Book[]>([]);
   const [vocabCount, setVocabCount] = useState<number>(0);
   const [msg, setMsg] = useState('');
@@ -58,6 +59,9 @@ export default function Bookshelf({ onOpen, onOpenVocab }: Props) {
         </label>
         <button type="button" className="btn" onClick={onOpenVocab}>
           生词本（{vocabCount}）
+        </button>
+        <button type="button" className="btn" onClick={onOpenBackup}>
+          备份与恢复
         </button>
         <span className="shelf-msg">{msg}</span>
       </div>
