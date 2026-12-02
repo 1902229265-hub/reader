@@ -126,7 +126,8 @@ function tripBreaker(statusCode: number, reason: string): void {
 export function shouldSkipTranslation(paragraph: Pick<Paragraph, 'html' | 'text'>): boolean {
   const text = paragraph.text.trim();
   if (!text) return true;
-  if (paragraph.html.trimStart().toLowerCase().startsWith('<pre')) return true;
+  const htmlLower = paragraph.html.trimStart().toLowerCase();
+  if (htmlLower.startsWith('<pre') || htmlLower.startsWith('<table')) return true;
   if (!/[a-zA-Z]/.test(text)) return true;
 
   const cjkMatches = text.match(/[\u4e00-\u9fff]/g);

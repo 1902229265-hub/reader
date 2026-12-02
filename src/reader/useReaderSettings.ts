@@ -3,6 +3,7 @@ import { persist } from 'zustand/middleware';
 
 export type FontKey = 'serif' | 'sans' | 'system';
 export type ThemeKey = 'white' | 'sepia' | 'green' | 'dark' | 'black';
+export type TranslationMode = 'off' | 'bilingual' | 'translation';
 
 export const FONT_STACKS: Record<FontKey, string> = {
   serif: 'Georgia, "Noto Serif SC", "Source Han Serif SC", "Songti SC", SimSun, serif',
@@ -25,6 +26,7 @@ interface SettingsValues {
   paragraphGap: number; // em
   pageWidth: number; // px，仅电脑上有明显效果
   theme: ThemeKey;
+  translationMode: TranslationMode;
 }
 
 interface ReaderSettings extends SettingsValues {
@@ -41,6 +43,7 @@ export const useReaderSettings = create<ReaderSettings>()(
       paragraphGap: 0.8,
       pageWidth: 720,
       theme: 'sepia',
+      translationMode: 'off',
       update: (patch) => set(patch),
     }),
     { name: 'reader-settings' },

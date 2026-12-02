@@ -1,10 +1,36 @@
-import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  createContext,
+  memo,
+  useCallback,
+  useContext,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import type { CSSProperties } from 'react';
-import { db } from '../core/db';
+import { db, getSetting } from '../core/db';
 import { getChapter } from '../core/library';
-import type { Book, Chapter } from '../core/types';
+import type { Book, Chapter, Paragraph } from '../core/types';
+import { SETTING_DEEPSEEK_API_KEY } from '../translate/deepseek';
+import {
+  getTranslatorStatus,
+  subscribeTranslatorStatus,
+  type TranslatorStatus,
+} from '../translate/translator';
+import {
+  abortParagraphTranslation,
+  cancelActiveTranslations,
+  hydrateChapterTranslations,
+  requestParagraphTranslation,
+  resetTranslationSession,
+  retryParagraphTranslation,
+  useParagraphTranslation,
+} from '../translate/useTranslation';
 import SettingsPanel from './SettingsPanel';
 import { FONT_STACKS, THEMES, useReaderSettings } from './useReaderSettings';
+import type { TranslationMode } from './useReaderSettings';
 import './reader.css';
 
 interface Props {
@@ -12,41 +38,144 @@ interface Props {
   onClose: () => void;
 }
 
+interface ReaderTranslationContextValue {
+  registerParagraph: (
+    el: HTMLElement | null,
+    prevEl: HTMLElement | null,
+    paragraph: Paragraph,
+  ) => void;
+  restoreAnchor: () => void;
+}
+
+const ReaderTranslationContext = createContext<ReaderTranslationContextValue | null>(null);
+
+const MODE_ORDER: TranslationMode[] = ['off', 'bilingual', 'translation'];
+const MODE_SHORT_LABEL: Record<TranslationMode, string> = {
+  off: '原文',
+  bilingual: '双语',
+  translation: '仅译',
+};
+const VISIBLE_DWELL_MS = 200;
+
+function getHeadingClass(html: string): string {
+  const match = html.trimStart().match(/^<(h[1-6])\b/i);
+  return match ? ` para-trans-${match[1].toLowerCase()}` : '';
+}
+
+/* 单段渲染：只订阅自身 hash 的译文状态，避免整本书重渲染 */
+const ParagraphView = memo(function ParagraphView({
+  chapterIndex,
+  index,
+  paragraph,
+}: {
+  chapterIndex: number;
+  index: number;
+  paragraph: Paragraph;
+}) {
+  const ctx = useContext(ReaderTranslationContext);
+  const mode = useReaderSettings((s) => s.translationMode);
+  const trans = useParagraphTranslation(paragraph.hash);
+
+  const elRef = useRef<HTMLDivElement | null>(null);
+  const mountedRef = useRef(false);
+
+  const setRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      const prev = elRef.current;
+      if (prev === node) return;
+      elRef.current = node;
+      ctx?.registerParagraph(node, prev, paragraph);
+    },
+    [ctx, paragraph],
+  );
+
+  // 首次挂载不触发补偿；仅当该段译文状态变化导致高度变化时按锚点补偿滚动位置
+  useLayoutEffect(() => {
+    if (!mountedRef.current) {
+      mountedRef.current = true;
+      return;
+    }
+    ctx?.restoreAnchor();
+  }, [trans, ctx]);
+
+  const isOnlyTrans = mode === 'translation';
+  const hasDone = trans.status === 'done';
+  const showOrig = mode === 'off' || mode === 'bilingual' || !hasDone;
+  const showTrans = mode !== 'off' && trans.status !== 'skipped' && trans.status !== 'idle';
+  const headingClass = hasDone ? getHeadingClass(paragraph.html) : '';
+
+  return (
+    <div
+      ref={setRef}
+      className="para"
+      data-pi={index}
+      data-pid={`${chapterIndex}:${index}`}
+    >
+      {showOrig && (
+        <div
+          className="para-orig"
+          // paragraph.html 在导入时已经过 DOMPurify 清洗
+          dangerouslySetInnerHTML={{ __html: paragraph.html }}
+        />
+      )}
+      {showTrans && trans.status === 'done' && (
+        <div className={`para-trans${isOnlyTrans ? ' para-trans-only' : ''}${headingClass}`}>
+          {trans.text}
+        </div>
+      )}
+      {showTrans && trans.status === 'loading' && (
+        <div className="para-trans para-trans-loading">翻译中…</div>
+      )}
+      {showTrans && trans.status === 'error' && (
+        <button
+          type="button"
+          className="para-trans para-trans-error"
+          onClick={() => retryParagraphTranslation(paragraph)}
+        >
+          翻译失败，点击重试
+        </button>
+      )}
+    </div>
+  );
+});
+
 /* 单章渲染。memo：追加/前插别的章节时，已有章节不会重新渲染 */
 const ChapterView = memo(function ChapterView({ chapter }: { chapter: Chapter }) {
   return (
     <section className="chapter" data-chapter={chapter.index}>
       {chapter.paragraphs.map((p, i) => (
-        <div
-          key={p.id}
-          className="para"
-          data-pi={i}
-          data-pid={`${chapter.index}:${i}`}
-          // p.html 在导入时已经过 DOMPurify 清洗
-          dangerouslySetInnerHTML={{ __html: p.html }}
-        />
+        <ParagraphView key={p.id} chapterIndex={chapter.index} index={i} paragraph={p} />
       ))}
     </section>
   );
 });
 
-/** 找出当前滚动容器顶部正在阅读的段落 */
-function findCurrentParagraph(
-  container: HTMLElement,
-): { chapterIndex: number; paragraphIndex: number } | null {
+/** 找出当前滚动容器顶部正在阅读的段落 DOM 元素 */
+function findCurrentParagraphEl(container: HTMLElement): HTMLElement | null {
   const top = container.getBoundingClientRect().top;
   for (const section of Array.from(container.querySelectorAll<HTMLElement>('section.chapter'))) {
     if (section.getBoundingClientRect().bottom <= top) continue;
     for (const p of Array.from(section.children) as HTMLElement[]) {
       if (p.getBoundingClientRect().bottom > top + 8) {
-        return {
-          chapterIndex: Number(section.dataset.chapter),
-          paragraphIndex: Number(p.dataset.pi),
-        };
+        return p;
       }
     }
   }
   return null;
+}
+
+/** 找出当前滚动容器顶部正在阅读的段落 */
+function findCurrentParagraph(
+  container: HTMLElement,
+): { chapterIndex: number; paragraphIndex: number } | null {
+  const el = findCurrentParagraphEl(container);
+  if (!el) return null;
+  const section = el.parentElement;
+  if (!section) return null;
+  return {
+    chapterIndex: Number(section.dataset.chapter),
+    paragraphIndex: Number(el.dataset.pi),
+  };
 }
 
 export default function ContinuousReader({ book, onClose }: Props) {
@@ -61,16 +190,88 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const chaptersRef = useRef<Chapter[]>([]); // 与 state 同步的副本，供异步回调读取最新值
   const [ready, setReady] = useState(false); // 初始位置恢复完成后才允许自动加载/保存进度
   const [panel, setPanel] = useState<'none' | 'settings' | 'toc'>('none');
+  const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
+  const [translatorStatus, setTranslatorStatus] = useState<TranslatorStatus>(() =>
+    getTranslatorStatus(),
+  );
 
   const genRef = useRef(0); // 每次「重新打开」自增，丢弃过期的异步结果
   const loadingRef = useRef(false);
   const pendingRestoreRef = useRef<{ chapter: number; paragraph: number } | null>(null);
   const prependHeightRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | undefined>(undefined);
+  const anchorRef = useRef<{ pid: string; offsetTop: number } | null>(null);
+  const anchorRafRef = useRef<number | null>(null);
+  const prevModeRef = useRef<TranslationMode>(settings.translationMode);
+
+  // 共享段落观察器状态（不随 chapters 重建）
+  const paraElementsRef = useRef<Map<HTMLElement, Paragraph>>(new Map());
+  const visibleTimersRef = useRef<Map<string, number>>(new Map());
+  const visibleIORef = useRef<IntersectionObserver | null>(null);
+  const prefetchIORef = useRef<IntersectionObserver | null>(null);
 
   const commit = useCallback((list: Chapter[]) => {
     chaptersRef.current = list;
     setChapters(list);
+  }, []);
+
+  /* ---------- 锚点记录与恢复（与 openAt / loadPrev 通过标志位互斥） ---------- */
+  const captureAnchor = useCallback(() => {
+    const c = scrollRef.current;
+    if (!c) return;
+    const el = findCurrentParagraphEl(c);
+    if (!el || !el.dataset.pid) return;
+    anchorRef.current = {
+      pid: el.dataset.pid,
+      offsetTop: el.getBoundingClientRect().top - c.getBoundingClientRect().top,
+    };
+  }, []);
+
+  const restoreAnchor = useCallback(() => {
+    const c = scrollRef.current;
+    const anchor = anchorRef.current;
+    // 若正在执行 openAt 恢复或 loadPrev 前插补偿，跳过锚点恢复，避免双重补偿
+    if (!c || !anchor || pendingRestoreRef.current !== null || prependHeightRef.current !== null) {
+      return;
+    }
+    const el = c.querySelector<HTMLElement>(`[data-pid="${anchor.pid}"]`);
+    if (!el) return;
+    const currentOffset = el.getBoundingClientRect().top - c.getBoundingClientRect().top;
+    const diff = currentOffset - anchor.offsetTop;
+    if (Math.abs(diff) > 0.5) {
+      c.scrollTop += diff;
+    }
+  }, []);
+
+  /* ---------- 监听翻译引擎状态与 API Key ---------- */
+  const checkApiKey = useCallback(async () => {
+    const key = await getSetting<string>(SETTING_DEEPSEEK_API_KEY);
+    setHasApiKey(typeof key === 'string' && key.trim().length > 0);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const key = await getSetting<string>(SETTING_DEEPSEEK_API_KEY);
+      if (!cancelled) {
+        setHasApiKey(typeof key === 'string' && key.trim().length > 0);
+      }
+    })();
+    const unsubscribe = subscribeTranslatorStatus(setTranslatorStatus);
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
+
+  // 离开书籍（卸载组件）时取消所有未完成翻译并清理状态
+  useEffect(() => {
+    return () => {
+      if (anchorRafRef.current !== null) {
+        window.cancelAnimationFrame(anchorRafRef.current);
+      }
+      resetTranslationSession();
+    };
   }, []);
 
   /* ---------- 从指定位置打开（初次打开、目录跳转都走这里） ---------- */
@@ -83,8 +284,14 @@ export default function ContinuousReader({ book, onClose }: Props) {
       if (!first || gen !== genRef.current) return;
       const second = idx + 1 < total ? await getChapter(book.id, idx + 1) : undefined;
       if (gen !== genRef.current) return;
+
+      const list = second ? [first, second] : [first];
+      // 提前批量读取已缓存译文，使段落挂载时即呈现最终高度
+      await hydrateChapterTranslations(list.flatMap((ch) => ch.paragraphs));
+      if (gen !== genRef.current) return;
+
       pendingRestoreRef.current = { chapter: idx, paragraph: paragraphIndex };
-      commit(second ? [first, second] : [first]);
+      commit(list);
     },
     [book.id, total, commit],
   );
@@ -113,6 +320,8 @@ export default function ContinuousReader({ book, onClose }: Props) {
     try {
       const ch = await getChapter(book.id, last.index + 1);
       if (!ch || gen !== genRef.current) return;
+      await hydrateChapterTranslations(ch.paragraphs);
+      if (gen !== genRef.current) return;
       commit([...chaptersRef.current, ch]);
     } finally {
       loadingRef.current = false;
@@ -128,6 +337,8 @@ export default function ContinuousReader({ book, onClose }: Props) {
     try {
       const ch = await getChapter(book.id, first.index - 1);
       if (!ch || gen !== genRef.current) return;
+      await hydrateChapterTranslations(ch.paragraphs);
+      if (gen !== genRef.current) return;
       // 记下前插之前的内容高度，渲染后据此补偿 scrollTop，保证眼前内容不跳动
       prependHeightRef.current = scrollRef.current?.scrollHeight ?? null;
       commit([ch, ...chaptersRef.current]);
@@ -148,6 +359,7 @@ export default function ContinuousReader({ book, onClose }: Props) {
       c.scrollTop = el
         ? el.getBoundingClientRect().top - c.getBoundingClientRect().top + c.scrollTop
         : 0;
+      captureAnchor();
       setReady(true);
       return;
     }
@@ -155,8 +367,16 @@ export default function ContinuousReader({ book, onClose }: Props) {
     if (prependHeightRef.current !== null) {
       c.scrollTop += c.scrollHeight - prependHeightRef.current;
       prependHeightRef.current = null;
+      captureAnchor();
     }
-  }, [chapters]);
+  }, [chapters, captureAnchor]);
+
+  /* ---------- 切换显示模式后，一次性按锚点恢复滚动位置 ---------- */
+  useLayoutEffect(() => {
+    if (prevModeRef.current === settings.translationMode) return;
+    prevModeRef.current = settings.translationMode;
+    restoreAnchor();
+  }, [settings.translationMode, restoreAnchor]);
 
   /* ---------- 上下哨兵：接近边缘就加载相邻章节 ---------- */
   useEffect(() => {
@@ -182,7 +402,113 @@ export default function ContinuousReader({ book, onClose }: Props) {
     return () => io.disconnect();
   }, [ready, chapters, loadPrev, loadNext]);
 
-  /* ---------- 阅读进度 ---------- */
+  /* ---------- 共享段落翻译观察器（仅在模式或 Key/熔断状态变化时启停） ---------- */
+  const registerParagraph = useCallback(
+    (el: HTMLElement | null, prevEl: HTMLElement | null, paragraph: Paragraph) => {
+      if (prevEl) {
+        visibleIORef.current?.unobserve(prevEl);
+        prefetchIORef.current?.unobserve(prevEl);
+        paraElementsRef.current.delete(prevEl);
+        const timer = visibleTimersRef.current.get(paragraph.hash);
+        if (timer !== undefined) {
+          window.clearTimeout(timer);
+          visibleTimersRef.current.delete(paragraph.hash);
+        }
+      }
+      if (el) {
+        paraElementsRef.current.set(el, paragraph);
+        visibleIORef.current?.observe(el);
+        prefetchIORef.current?.observe(el);
+      }
+    },
+    [],
+  );
+
+  const canTranslate =
+    settings.translationMode !== 'off' && hasApiKey === true && translatorStatus.state === 'ok';
+
+  useEffect(() => {
+    if (settings.translationMode === 'off') {
+      cancelActiveTranslations();
+    }
+  }, [settings.translationMode]);
+
+  useEffect(() => {
+    if (!ready || !canTranslate) return;
+    const root = scrollRef.current;
+    if (!root) return;
+
+    const timers = visibleTimersRef.current;
+    const elements = paraElementsRef.current;
+
+    const clearDwellTimer = (hash: string) => {
+      const id = timers.get(hash);
+      if (id !== undefined) {
+        window.clearTimeout(id);
+        timers.delete(hash);
+      }
+    };
+
+    // 视口内停留 200ms 才发 high 请求，避免快速滑动触发无效请求
+    const visibleIO = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const p = elements.get(entry.target as HTMLElement);
+          if (!p) continue;
+          if (entry.isIntersecting) {
+            if (!timers.has(p.hash)) {
+              const id = window.setTimeout(() => {
+                timers.delete(p.hash);
+                requestParagraphTranslation(p, 'high');
+              }, VISIBLE_DWELL_MS);
+              timers.set(p.hash, id);
+            }
+          } else {
+            clearDwellTimer(p.hash);
+          }
+        }
+      },
+      { root, rootMargin: '0px' },
+    );
+
+    // 视口下方约 2 屏内低优先级预取；离开该范围则取消尚未发出的请求
+    const prefetchIO = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const p = elements.get(entry.target as HTMLElement);
+          if (!p) continue;
+          if (entry.isIntersecting) {
+            requestParagraphTranslation(p, 'low');
+          } else {
+            clearDwellTimer(p.hash);
+            abortParagraphTranslation(p.hash);
+          }
+        }
+      },
+      { root, rootMargin: '0px 0px 200% 0px' },
+    );
+
+    visibleIORef.current = visibleIO;
+    prefetchIORef.current = prefetchIO;
+
+    for (const el of elements.keys()) {
+      visibleIO.observe(el);
+      prefetchIO.observe(el);
+    }
+
+    return () => {
+      visibleIO.disconnect();
+      prefetchIO.disconnect();
+      visibleIORef.current = null;
+      prefetchIORef.current = null;
+      for (const id of timers.values()) {
+        window.clearTimeout(id);
+      }
+      timers.clear();
+    };
+  }, [ready, canTranslate]);
+
+  /* ---------- 阅读进度与滚动锚点记录 ---------- */
   const saveProgress = useCallback(() => {
     const c = scrollRef.current;
     if (!c) return;
@@ -198,6 +524,12 @@ export default function ContinuousReader({ book, onClose }: Props) {
 
   const onScroll = () => {
     if (!ready) return;
+    if (anchorRafRef.current === null) {
+      anchorRafRef.current = window.requestAnimationFrame(() => {
+        anchorRafRef.current = null;
+        captureAnchor();
+      });
+    }
     window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(saveProgress, 400);
   };
@@ -206,6 +538,18 @@ export default function ContinuousReader({ book, onClose }: Props) {
     if (ready) saveProgress();
     onClose();
   };
+
+  const cycleTranslationMode = () => {
+    captureAnchor();
+    const idx = MODE_ORDER.indexOf(settings.translationMode);
+    const next = MODE_ORDER[(idx + 1) % MODE_ORDER.length];
+    settings.update({ translationMode: next });
+  };
+
+  const translationContextValue = useMemo<ReaderTranslationContextValue>(
+    () => ({ registerParagraph, restoreAnchor }),
+    [registerParagraph, restoreAnchor],
+  );
 
   /* ---------- 样式变量 ---------- */
   const theme = THEMES[settings.theme];
@@ -222,52 +566,88 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const lastLoaded = chapters[chapters.length - 1];
   const atEnd = !!lastLoaded && lastLoaded.index === total - 1;
 
+  const showNoKeyBanner = settings.translationMode !== 'off' && hasApiKey === false;
+  const showBlockedBanner =
+    settings.translationMode !== 'off' && !showNoKeyBanner && translatorStatus.state === 'blocked';
+
   return (
-    <div className="reader-root" style={cssVars}>
-      <header className="reader-bar">
-        <button type="button" onClick={handleClose}>
-          ← 书架
-        </button>
-        <div className="title">{book.title}</div>
-        <button type="button" onClick={() => setPanel(panel === 'toc' ? 'none' : 'toc')}>
-          目录
-        </button>
-        <button type="button" onClick={() => setPanel(panel === 'settings' ? 'none' : 'settings')}>
-          Aa
-        </button>
-      </header>
+    <ReaderTranslationContext.Provider value={translationContextValue}>
+      <div className="reader-root" style={cssVars}>
+        <header className="reader-bar">
+          <button type="button" onClick={handleClose}>
+            ← 书架
+          </button>
+          <div className="title">{book.title}</div>
+          <button
+            type="button"
+            onClick={cycleTranslationMode}
+            title="切换翻译显示模式（原文 / 双语 / 仅译）"
+          >
+            {MODE_SHORT_LABEL[settings.translationMode]}
+          </button>
+          <button type="button" onClick={() => setPanel(panel === 'toc' ? 'none' : 'toc')}>
+            目录
+          </button>
+          <button type="button" onClick={() => setPanel(panel === 'settings' ? 'none' : 'settings')}>
+            Aa
+          </button>
+        </header>
 
-      <div className="reader-scroll" ref={scrollRef} onScroll={onScroll}>
-        <div ref={topRef} className="sentinel" />
-        <article className="reader-content">
-          {!ready && chapters.length === 0 && <p className="loading">加载中…</p>}
-          {chapters.map((ch) => (
-            <ChapterView key={ch.id} chapter={ch} />
-          ))}
-          {atEnd && <p className="the-end">— 全书完 —</p>}
-        </article>
-        <div ref={bottomRef} className="sentinel" />
-      </div>
-
-      {panel !== 'none' && <div className="backdrop" onClick={() => setPanel('none')} />}
-      {panel === 'settings' && <SettingsPanel />}
-      {panel === 'toc' && (
-        <div className="panel toc">
-          {book.chapters.map((c) => (
-            <button
-              key={c.id}
-              type="button"
-              className="toc-item"
-              onClick={() => {
-                setPanel('none');
-                void openAt(c.index, 0);
-              }}
-            >
-              {c.title}
+        {(showNoKeyBanner || showBlockedBanner) && (
+          <div className="translate-banner">
+            <span className="translate-banner-text">
+              {showNoKeyBanner
+                ? '尚未填写 DeepSeek API Key，请先配置后再开启翻译。'
+                : `翻译已暂停：请检查 API Key 或余额（${
+                    translatorStatus.state === 'blocked' ? translatorStatus.reason : ''
+                  }）`}
+            </span>
+            <button type="button" onClick={() => setPanel('settings')}>
+              去设置
             </button>
-          ))}
+          </div>
+        )}
+
+        <div className="reader-scroll" ref={scrollRef} onScroll={onScroll}>
+          <div ref={topRef} className="sentinel" />
+          <article className="reader-content">
+            {!ready && chapters.length === 0 && <p className="loading">加载中…</p>}
+            {chapters.map((ch) => (
+              <ChapterView key={ch.id} chapter={ch} />
+            ))}
+            {atEnd && <p className="the-end">— 全书完 —</p>}
+          </article>
+          <div ref={bottomRef} className="sentinel" />
         </div>
-      )}
-    </div>
+
+        {panel !== 'none' && (
+          <div
+            className="backdrop"
+            onClick={() => {
+              setPanel('none');
+              void checkApiKey();
+            }}
+          />
+        )}
+        {panel === 'settings' && <SettingsPanel onApiConfigSaved={() => void checkApiKey()} />}
+        {panel === 'toc' && (
+          <div className="panel toc">
+            {book.chapters.map((c) => (
+              <button
+                key={c.id}
+                type="button"
+                className="toc-item"
+                onClick={() => {
+                  setPanel('none');
+                  void openAt(c.index, 0);
+                }}
+              >
+                {c.title}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+    </ReaderTranslationContext.Provider>
   );
 }

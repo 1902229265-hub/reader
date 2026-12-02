@@ -8,13 +8,19 @@ import {
 } from '../translate/deepseek';
 import { resetTranslator } from '../translate/translator';
 import { THEMES, useReaderSettings } from './useReaderSettings';
-import type { FontKey, ThemeKey } from './useReaderSettings';
+import type { FontKey, ThemeKey, TranslationMode } from './useReaderSettings';
 
 const FONT_LABELS: Record<FontKey, string> = {
   serif: '衬线',
   sans: '无衬线',
   system: '系统默认',
 };
+
+const TRANSLATION_MODES: Array<{ key: TranslationMode; label: string }> = [
+  { key: 'off', label: '仅原文' },
+  { key: 'bilingual', label: '双语对照' },
+  { key: 'translation', label: '仅译文' },
+];
 
 interface RangeRowProps {
   label: string;
@@ -42,7 +48,11 @@ function RangeRow({ label, value, min, max, step, onChange }: RangeRowProps) {
   );
 }
 
-export default function SettingsPanel() {
+interface SettingsPanelProps {
+  onApiConfigSaved?: () => void;
+}
+
+export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) {
   const s = useReaderSettings();
 
   const [apiKey, setApiKey] = useState('');
@@ -67,21 +77,28 @@ export default function SettingsPanel() {
   }, []);
 
   function saveApiKey() {
-    void setSetting(SETTING_DEEPSEEK_API_KEY, apiKey.trim());
-    resetTranslator();
+    void setSetting(SETTING_DEEPSEEK_API_KEY, apiKey.trim()).then(() => {
+      resetTranslator();
+      onApiConfigSaved?.();
+    });
   }
 
   function saveBaseUrl() {
-    void setSetting(SETTING_DEEPSEEK_BASE_URL, baseUrl.trim());
-    resetTranslator();
+    void setSetting(SETTING_DEEPSEEK_BASE_URL, baseUrl.trim()).then(() => {
+      resetTranslator();
+      onApiConfigSaved?.();
+    });
   }
 
   async function onTestConnection() {
     const trimmedKey = apiKey.trim();
     const trimmedBaseUrl = baseUrl.trim();
-    void setSetting(SETTING_DEEPSEEK_API_KEY, trimmedKey);
-    void setSetting(SETTING_DEEPSEEK_BASE_URL, trimmedBaseUrl);
+    await Promise.all([
+      setSetting(SETTING_DEEPSEEK_API_KEY, trimmedKey),
+      setSetting(SETTING_DEEPSEEK_BASE_URL, trimmedBaseUrl),
+    ]);
     resetTranslator();
+    onApiConfigSaved?.();
 
     setTesting(true);
     setTestResult(null);
@@ -148,6 +165,22 @@ export default function SettingsPanel() {
 
       <div className="settings-section">
         <div className="settings-section-title">翻译</div>
+
+        <div className="row">
+          <label className="wide">显示模式</label>
+          <div className="mode-group">
+            {TRANSLATION_MODES.map((m) => (
+              <button
+                key={m.key}
+                type="button"
+                className={`mode-btn${s.translationMode === m.key ? ' active' : ''}`}
+                onClick={() => s.update({ translationMode: m.key })}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+        </div>
 
         <div className="row">
           <label className="wide" htmlFor="deepseek-api-key">
