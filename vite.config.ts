@@ -8,6 +8,10 @@ export default defineConfig({
     react(),
     VitePWA({
       registerType: 'autoUpdate',
+      workbox: {
+        // 词表文件较大，不在安装时预缓存，仅在首次使用时按需 fetch 并存入 IndexedDB
+        globIgnores: ['**/data/**'],
+      },
       includeAssets: [
         'favicon.svg',
         'apple-touch-icon.png',

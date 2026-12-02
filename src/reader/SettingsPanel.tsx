@@ -8,7 +8,7 @@ import {
 } from '../translate/deepseek';
 import { resetTranslator } from '../translate/translator';
 import { THEMES, useReaderSettings } from './useReaderSettings';
-import type { FontKey, ThemeKey, TranslationMode } from './useReaderSettings';
+import type { FontKey, ThemeKey, TranslationMode, VocabLevel } from './useReaderSettings';
 
 const FONT_LABELS: Record<FontKey, string> = {
   serif: '衬线',
@@ -21,6 +21,16 @@ const TRANSLATION_MODES: Array<{ key: TranslationMode; label: string }> = [
   { key: 'bilingual', label: '双语对照' },
   { key: 'translation', label: '仅译文' },
 ];
+
+const VOCAB_LEVEL_LABELS: Record<VocabLevel, string> = {
+  zk: '初中',
+  gk: '高中',
+  cet4: '四级',
+  cet6: '六级',
+  ky: '考研',
+  ielts_toefl: '雅思 / 托福',
+  custom: '自定义词频阈值',
+};
 
 interface RangeRowProps {
   label: string;
@@ -232,6 +242,38 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
               <div className="test-hint">如果是跨域或网络问题，请打开 F12 控制台查看详细信息。</div>
             )}
           </div>
+        )}
+      </div>
+
+      <div className="settings-section">
+        <div className="settings-section-title">生词</div>
+
+        <div className="row">
+          <label className="wide" htmlFor="vocab-level-select">
+            英语水平
+          </label>
+          <select
+            id="vocab-level-select"
+            value={s.vocabLevel}
+            onChange={(e) => s.update({ vocabLevel: e.target.value as VocabLevel })}
+          >
+            {(Object.keys(VOCAB_LEVEL_LABELS) as VocabLevel[]).map((k) => (
+              <option key={k} value={k}>
+                {VOCAB_LEVEL_LABELS[k]}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {s.vocabLevel === 'custom' && (
+          <RangeRow
+            label="词频"
+            value={s.vocabFreqThreshold}
+            min={1000}
+            max={20000}
+            step={500}
+            onChange={(v) => s.update({ vocabFreqThreshold: v })}
+          />
         )}
       </div>
     </div>

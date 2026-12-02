@@ -1,9 +1,11 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
+import type { VocabLevel } from '../vocab/annotate';
 
 export type FontKey = 'serif' | 'sans' | 'system';
 export type ThemeKey = 'white' | 'sepia' | 'green' | 'dark' | 'black';
 export type TranslationMode = 'off' | 'bilingual' | 'translation';
+export type { VocabLevel };
 
 export const FONT_STACKS: Record<FontKey, string> = {
   serif: 'Georgia, "Noto Serif SC", "Source Han Serif SC", "Songti SC", SimSun, serif',
@@ -27,6 +29,8 @@ interface SettingsValues {
   pageWidth: number; // px，仅电脑上有明显效果
   theme: ThemeKey;
   translationMode: TranslationMode;
+  vocabLevel: VocabLevel;
+  vocabFreqThreshold: number; // 自定义词频排名阈值
 }
 
 interface ReaderSettings extends SettingsValues {
@@ -44,6 +48,8 @@ export const useReaderSettings = create<ReaderSettings>()(
       pageWidth: 720,
       theme: 'sepia',
       translationMode: 'off',
+      vocabLevel: 'cet4',
+      vocabFreqThreshold: 5000,
       update: (patch) => set(patch),
     }),
     { name: 'reader-settings' },
