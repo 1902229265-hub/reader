@@ -60,14 +60,31 @@ export default function BackupPage({ onBack }: BackupPageProps) {
         onProgress: setExportMsg,
       });
 
-      const url = URL.createObjectURL(res.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = res.filename;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      URL.revokeObjectURL(url);
+      const isTauri = typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+      if (isTauri) {
+        const [{ save }, { writeTextFile }] = await Promise.all([
+          import('@tauri-apps/plugin-dialog'),
+          import('@tauri-apps/plugin-fs'),
+        ]);
+        const filePath = await save({
+          defaultPath: res.filename,
+          filters: [{ name: 'JSON', extensions: ['json'] }],
+        });
+        if (!filePath) {
+          setExportMsg('');
+          return;
+        }
+        await writeTextFile(filePath, await res.blob.text());
+      } else {
+        const url = URL.createObjectURL(res.blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = res.filename;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        URL.revokeObjectURL(url);
+      }
 
       setExportMsg(
         `已导出 ${res.filename}（${formatSize(res.blob.size)}）：生词/已掌握 ${res.counts.vocab} 条、进度 ${res.counts.progress} 本、翻译缓存 ${res.counts.translations} 条、释义缓存 ${res.counts.glosses} 条。`,
