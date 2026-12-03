@@ -10,6 +10,7 @@ export interface Book {
   id: string; // 文件内容哈希
   title: string;
   author?: string;
+  cover?: string; // 压缩后的封面 Data URL（可选，兼容旧记录）
   format: BookFormat;
   chapters: ChapterMeta[]; // 目录，不含正文
   addedAt: number;

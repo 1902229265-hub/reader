@@ -5,6 +5,7 @@ import type { Book, Chapter } from './types';
 export interface ImportResult {
   book: Book;
   alreadyExisted: boolean;
+  coverUpdated?: boolean;
 }
 
 /** 解析并存入本地数据库。同一本书（文件内容相同）不会重复导入 */
@@ -12,7 +13,18 @@ export async function importBookFile(file: File): Promise<ImportResult> {
   const parsed = await parseBookFile(file);
 
   const existing = await db.books.get(parsed.book.id);
-  if (existing) return { book: existing, alreadyExisted: true };
+  if (existing) {
+    // 重新导入同一本 EPUB 时，若解析到了封面则更新 cover（保留原有章节与阅读进度）
+    if (parsed.book.cover && existing.cover !== parsed.book.cover) {
+      await db.books.update(existing.id, { cover: parsed.book.cover });
+      return {
+        book: { ...existing, cover: parsed.book.cover },
+        alreadyExisted: true,
+        coverUpdated: true,
+      };
+    }
+    return { book: existing, alreadyExisted: true, coverUpdated: false };
+  }
 
   await db.transaction('rw', db.books, db.chapters, async () => {
     await db.books.add(parsed.book);

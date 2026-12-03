@@ -13,7 +13,7 @@ import {
 export type ParagraphTranslationState =
   | { status: 'idle' }
   | { status: 'loading' }
-  | { status: 'done'; text: string }
+  | { status: 'done'; text: string; fresh?: boolean }
   | { status: 'skipped' }
   | { status: 'error'; message: string };
 
@@ -112,7 +112,7 @@ export async function hydrateChapterTranslations(paragraphs: Paragraph[]): Promi
   if (hashesToQuery.length === 0) return;
   const cached = await getCachedTranslations(hashesToQuery);
   for (const [hash, text] of cached.entries()) {
-    setState(hash, { status: 'done', text });
+    setState(hash, { status: 'done', text, fresh: false });
   }
 }
 
@@ -156,7 +156,7 @@ export function requestParagraphTranslation(
       if (myEpoch !== sessionEpoch) return;
       if (activeRequests.get(hash)?.controller !== controller) return;
       activeRequests.delete(hash);
-      setState(hash, text ? { status: 'done', text } : SKIPPED_STATE);
+      setState(hash, text ? { status: 'done', text, fresh: true } : SKIPPED_STATE);
     })
     .catch((err: unknown) => {
       if (myEpoch !== sessionEpoch) return;

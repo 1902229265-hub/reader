@@ -39,7 +39,7 @@ import {
   subscribeAnnotationsInvalidated,
   useParagraphAnnotation,
 } from '../vocab/useAnnotation';
-import WordCard, { closeWordCard, openWordCard } from '../vocab/WordCard';
+import WordCard, { closeWordCard, openWordCard, useWordCardOpen } from '../vocab/WordCard';
 import SettingsPanel from './SettingsPanel';
 import { FONT_STACKS, THEMES, useReaderSettings } from './useReaderSettings';
 import type { TranslationMode } from './useReaderSettings';
@@ -140,12 +140,19 @@ const ParagraphView = memo(function ParagraphView({
         />
       )}
       {showTrans && trans.status === 'done' && (
-        <div className={`para-trans${isOnlyTrans ? ' para-trans-only' : ''}${headingClass}`}>
+        <div
+          className={`para-trans${isOnlyTrans ? ' para-trans-only' : ''}${
+            trans.fresh ? ' para-trans-fresh' : ''
+          }${headingClass}`}
+        >
           {trans.text}
         </div>
       )}
       {showTrans && trans.status === 'loading' && (
-        <div className="para-trans para-trans-loading">翻译中…</div>
+        <div className="para-trans para-trans-skeleton" aria-label="翻译中">
+          <span className="skeleton-line skeleton-line-1" />
+          <span className="skeleton-line skeleton-line-2" />
+        </div>
       )}
       {showTrans && trans.status === 'error' && (
         <button
@@ -211,6 +218,8 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const chaptersRef = useRef<Chapter[]>([]); // 与 state 同步的副本，供异步回调读取最新值
   const [ready, setReady] = useState(false); // 初始位置恢复完成后才允许自动加载/保存进度
   const [panel, setPanel] = useState<'none' | 'settings' | 'toc'>('none');
+  const [barHidden, setBarHidden] = useState(false);
+  const isWordCardOpen = useWordCardOpen();
   const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
   const [translatorStatus, setTranslatorStatus] = useState<TranslatorStatus>(() =>
     getTranslatorStatus(),
@@ -223,6 +232,8 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const saveTimerRef = useRef<number | undefined>(undefined);
   const anchorRef = useRef<{ pid: string; offsetTop: number } | null>(null);
   const anchorRafRef = useRef<number | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const progressFillRef = useRef<HTMLDivElement>(null);
   const prevModeRef = useRef<TranslationMode>(settings.translationMode);
   const prevAnnotateConfigRef = useRef(
     `${settings.annotateEnabled}:${settings.vocabLevel}:${settings.vocabFreqThreshold}`,
@@ -590,6 +601,34 @@ export default function ContinuousReader({ book, onClose }: Props) {
     settings.vocabFreqThreshold,
   ]);
 
+  /* ---------- Esc 键唤出顶栏或关闭面板 ---------- */
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return;
+      if (panel !== 'none') {
+        setPanel('none');
+      } else {
+        setBarHidden(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [panel]);
+
+  /* ---------- 更新顶部 2px 阅读进度线（直接驱动 transform: scaleX，零重渲染） ---------- */
+  const updateProgressBar = useCallback(() => {
+    const fill = progressFillRef.current;
+    const c = scrollRef.current;
+    const list = chaptersRef.current;
+    if (!fill || !c || list.length === 0 || total <= 0) return;
+
+    const scrollable = Math.max(1, c.scrollHeight - c.clientHeight);
+    const localRatio = Math.min(1, Math.max(0, c.scrollTop / scrollable));
+    const firstIdx = list[0].index;
+    const ratio = Math.min(1, Math.max(0, (firstIdx + localRatio * list.length) / total));
+    fill.style.transform = `scaleX(${ratio})`;
+  }, [total]);
+
   /* ---------- 阅读进度与滚动锚点记录 ---------- */
   const saveProgress = useCallback(() => {
     const c = scrollRef.current;
@@ -610,11 +649,33 @@ export default function ContinuousReader({ book, onClose }: Props) {
       anchorRafRef.current = window.requestAnimationFrame(() => {
         anchorRafRef.current = null;
         captureAnchor();
+        updateProgressBar();
+
+        const c = scrollRef.current;
+        if (c) {
+          const cur = c.scrollTop;
+          const delta = cur - lastScrollTopRef.current;
+          lastScrollTopRef.current = cur;
+          if (cur <= 40 || delta < -4) {
+            setBarHidden(false);
+          } else if (delta > 4 && cur > 40) {
+            setBarHidden(true);
+          }
+        }
       });
     }
     window.clearTimeout(saveTimerRef.current);
     saveTimerRef.current = window.setTimeout(saveProgress, 400);
   };
+
+  useEffect(() => {
+    if (ready) {
+      if (scrollRef.current) {
+        lastScrollTopRef.current = scrollRef.current.scrollTop;
+      }
+      updateProgressBar();
+    }
+  }, [ready, chapters, updateProgressBar]);
 
   const handleClose = () => {
     if (ready) saveProgress();
@@ -678,11 +739,22 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const needsAi = settings.translationMode !== 'off' || settings.annotateEnabled;
   const showNoKeyBanner = needsAi && hasApiKey === false;
   const showBlockedBanner = needsAi && !showNoKeyBanner && translatorStatus.state === 'blocked';
+  const effectiveBarHidden = barHidden && panel === 'none' && !isWordCardOpen;
+
+  const onRootMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (e.clientY <= 48 && barHidden) {
+      setBarHidden(false);
+    }
+  };
 
   return (
     <ReaderTranslationContext.Provider value={translationContextValue}>
-      <div className="reader-root" style={cssVars}>
-        <header className="reader-bar">
+      <div className="reader-root" style={cssVars} onMouseMove={onRootMouseMove}>
+        <div className="reading-progress-track" aria-hidden="true">
+          <div ref={progressFillRef} className="reading-progress-fill" />
+        </div>
+
+        <header className={`reader-bar${effectiveBarHidden ? ' hidden' : ''}`}>
           <button type="button" onClick={handleClose}>
             ← 书架
           </button>
@@ -711,7 +783,7 @@ export default function ContinuousReader({ book, onClose }: Props) {
         </header>
 
         {(showNoKeyBanner || showBlockedBanner) && (
-          <div className="translate-banner">
+          <div className={`translate-banner${effectiveBarHidden ? ' bar-hidden' : ''}`}>
             <span className="translate-banner-text">
               {showNoKeyBanner
                 ? '尚未填写 DeepSeek API Key，请先配置后再开启翻译。'

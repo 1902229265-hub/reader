@@ -49,6 +49,10 @@ function getCardSnapshot(): ActiveWordCard | null {
   return activeCard;
 }
 
+export function useWordCardOpen(): boolean {
+  return useSyncExternalStore(subscribeCard, () => activeCard !== null);
+}
+
 const SCROLL_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' ']);
 const UNDO_TOAST_MS = 5000;
 
@@ -183,6 +187,28 @@ export default function WordCard({ bookId }: WordCardProps) {
     const lemma = card.word.lemma;
     await setMastered(lemma, true);
     closeWordCard();
+
+    // 柔和消退当前正文中该生词的注释（220ms），随后无缝替换为最新标注 HTML
+    const reducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const escaped =
+      typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(lemma)
+        : lemma.replace(/["\\]/g, '\\$&');
+    const nodes = document.querySelectorAll<HTMLElement>(
+      `.reader-scroll ruby.vocab-ruby[data-lemma="${escaped}"]`,
+    );
+
+    if (!reducedMotion && nodes.length > 0) {
+      for (const el of nodes) {
+        el.classList.add('vocab-mastering');
+      }
+      await new Promise<void>((resolve) => {
+        window.setTimeout(resolve, 220);
+      });
+    }
+
     invalidateAnnotations();
 
     setUndoLemma(lemma);

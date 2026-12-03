@@ -5,16 +5,57 @@
   flex-direction: column;
   background: var(--bg);
   color: var(--fg);
+  transition:
+    background-color 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 250ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+/* ---- 顶部 2px 极细阅读进度线（仅 transform: scaleX 驱动） ---- */
+.reading-progress-track {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  z-index: 30;
+  pointer-events: none;
+  background: transparent;
+}
+
+.reading-progress-fill {
+  width: 100%;
+  height: 100%;
+  transform-origin: left center;
+  transform: scaleX(0);
+  background: color-mix(in srgb, var(--fg) 42%, transparent);
+  will-change: transform;
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .reader-bar {
-  flex: none;
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 8;
   display: flex;
   align-items: center;
   gap: 8px;
   padding: 8px 12px;
+  background: var(--bg);
   border-bottom: 1px solid color-mix(in srgb, var(--fg) 15%, transparent);
   font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+  will-change: transform;
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 250ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.reader-bar.hidden {
+  transform: translateY(-100%);
+  pointer-events: none;
 }
 
 .reader-bar .title {
@@ -36,6 +77,14 @@
   padding: 4px 10px;
   font-size: 14px;
   cursor: pointer;
+  transition:
+    transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 150ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.reader-bar button:active {
+  transform: scale(0.96);
 }
 
 .reader-bar button.active {
@@ -59,7 +108,7 @@
 .reader-content {
   max-width: var(--width);
   margin: 0 auto;
-  padding: 24px 20px 30vh;
+  padding: 68px 20px 30vh;
   font-family: var(--font);
   font-size: var(--size);
   line-height: var(--lh);
@@ -168,6 +217,7 @@ ruby.vocab-ruby {
   ruby-align: center;
   cursor: pointer;
   border-radius: 3px;
+  transition: background-color 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -184,6 +234,18 @@ rt.vocab-rt {
   color: color-mix(in srgb, var(--fg) 58%, transparent);
   user-select: none;
   -webkit-user-select: none;
+  transition:
+    opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+ruby.vocab-ruby.vocab-mastering {
+  background: transparent;
+}
+
+ruby.vocab-ruby.vocab-mastering rt.vocab-rt {
+  opacity: 0;
+  transform: translateY(-2px);
 }
 
 /* ---- 点击生词卡片与底部撤销提示 ---- */
@@ -191,6 +253,49 @@ rt.vocab-rt {
   position: fixed;
   inset: 0;
   z-index: 19;
+}
+
+@keyframes word-card-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes word-card-sheet {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes trans-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes skeleton-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 0.7;
+  }
 }
 
 .word-card {
@@ -207,6 +312,11 @@ rt.vocab-rt {
   font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
   font-size: 14px;
   line-height: 1.5;
+  animation: word-card-pop 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    background-color 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 250ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .word-card-head {
@@ -384,6 +494,34 @@ rt.vocab-rt {
 .para-trans-only.para-trans-h5,
 .para-trans-only.para-trans-h6 { font-size: 1.05em; }
 
+.para-trans-fresh {
+  animation: trans-fade-in 180ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.para-trans-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.skeleton-line {
+  display: block;
+  height: 0.78em;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--fg) 14%, transparent);
+  animation: skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+.skeleton-line-1 {
+  width: 88%;
+}
+
+.skeleton-line-2 {
+  width: 62%;
+}
+
 .para-trans-loading {
   font-size: 0.8em;
   opacity: 0.55;
@@ -404,7 +542,11 @@ rt.vocab-rt {
 
 /* ---- 翻译状态提示横幅 ---- */
 .translate-banner {
-  flex: none;
+  position: fixed;
+  top: 47px;
+  left: 0;
+  right: 0;
+  z-index: 7;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -414,6 +556,14 @@ rt.vocab-rt {
   font-size: 13px;
   border-bottom: 1px solid color-mix(in srgb, var(--fg) 15%, transparent);
   background: color-mix(in srgb, var(--fg) 6%, var(--bg));
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    background-color 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 250ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.translate-banner.bar-hidden {
+  transform: translateY(-47px);
 }
 
 .translate-banner-text {
@@ -456,6 +606,11 @@ rt.vocab-rt {
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
   font-family: system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
   font-size: 14px;
+  animation: word-card-pop 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  transition:
+    background-color 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 250ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 250ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .panel.toc {
@@ -634,6 +789,7 @@ rt.vocab-rt {
     max-width: none;
     max-height: 65vh;
     border-radius: 14px 14px 0 0;
+    animation: word-card-sheet 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
   }
 
   .reader-content {
