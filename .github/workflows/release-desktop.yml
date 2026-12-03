@@ -1,0 +1,72 @@
+name: Release Desktop (macOS + Windows)
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-desktop:
+    permissions:
+      contents: write
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            rustTargets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: --target universal-apple-darwin --bundles dmg
+          - platform: windows-latest
+            rustTargets: x86_64-pc-windows-msvc
+            args: --bundles nsis
+
+    runs-on: ${{ matrix.platform }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rustTargets }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build and release Tauri installer
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: 'v__VERSION__'
+          releaseName: 'Bilingual Reader v__VERSION__'
+          releaseBody: |
+            双语学习阅读器桌面端安装包（macOS Universal 通用版 `.dmg` + Windows x64 中文安装程序 `.exe`）。
+
+            - **macOS**：同时支持 Apple Silicon（M 系列）与 Intel 芯片。首次打开如遇未公证拦截，可在终端运行：
+              `xattr -cr "/Applications/Bilingual Reader.app"`
+            - **Windows**：双击 `.exe` 安装，首次运行若缺少 WebView2 会自动联网引导安装。
+          releaseDraft: true
+          prerelease: false
+          args: ${{ matrix.args }}
