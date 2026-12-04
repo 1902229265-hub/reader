@@ -1,0 +1,193 @@
+name: Android Debug APK (ARM64)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-debug-apk-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22'
+  JAVA_VERSION: '17'
+  ANDROID_PLATFORM_PRIMARY: 'android-36'
+  ANDROID_PLATFORM_COMPAT: 'android-35'
+  ANDROID_BUILD_TOOLS_VERSION: '35.0.0'
+  ANDROID_NDK_VERSION: '27.2.12479018'
+  ANDROID_DEBUG_IDENTIFIER: 'com.bilingual.reader.debug'
+
+jobs:
+  build-android-debug-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Setup Rust toolchain (with aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK, Build-Tools and NDK (pinned versions)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platform-tools
+            platforms;${{ env.ANDROID_PLATFORM_PRIMARY }}
+            platforms;${{ env.ANDROID_PLATFORM_COMPAT }}
+            build-tools;${{ env.ANDROID_BUILD_TOOLS_VERSION }}
+            ndk;${{ env.ANDROID_NDK_VERSION }}
+
+      - name: Export and verify Android toolchain paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_HOME:-}" ] || [ ! -d "${ANDROID_HOME}" ]; then
+            echo "::error::ANDROID_HOME is not set or does not exist"
+            exit 1
+          fi
+
+          NDK_DIR="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+
+          if [ ! -d "${NDK_DIR}" ]; then
+            echo "::error::Expected NDK directory not found: ${NDK_DIR}"
+            exit 1
+          fi
+          if [ ! -x "${BUILD_TOOLS_DIR}/apksigner" ] || [ ! -x "${BUILD_TOOLS_DIR}/aapt2" ]; then
+            echo "::error::Expected apksigner/aapt2 not found in: ${BUILD_TOOLS_DIR}"
+            exit 1
+          fi
+
+          {
+            echo "ANDROID_HOME=${ANDROID_HOME}"
+            echo "NDK_HOME=${NDK_DIR}"
+            echo "ANDROID_NDK_HOME=${NDK_DIR}"
+            echo "BUILD_TOOLS_DIR=${BUILD_TOOLS_DIR}"
+          } >> "${GITHUB_ENV}"
+          echo "${BUILD_TOOLS_DIR}" >> "${GITHUB_PATH}"
+
+          echo "Node: $(node -v)"
+          echo "Rust: $(rustc --version)"
+          echo "Java: $(java -version 2>&1 | head -n 1)"
+          echo "ANDROID_HOME=${ANDROID_HOME}"
+          echo "NDK_HOME=${NDK_DIR}"
+          echo "BUILD_TOOLS_DIR=${BUILD_TOOLS_DIR}"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize Android project (isolated debug identifier)
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBUG_CONFIG="{\"identifier\":\"${ANDROID_DEBUG_IDENTIFIER}\"}"
+          npx tauri android init --ci --skip-targets-install --config "${DEBUG_CONFIG}"
+
+      - name: Build ARM64 debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEBUG_CONFIG="{\"identifier\":\"${ANDROID_DEBUG_IDENTIFIER}\"}"
+          npx tauri android build \
+            --ci \
+            --debug \
+            --apk \
+            --split-per-abi \
+            --target aarch64 \
+            --config "${DEBUG_CONFIG}"
+
+      - name: Verify APK signature, package ID, version and ABI
+        id: verify_apk
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          # 1. 确认未生成 AAB
+          if [ -d "src-tauri/gen/android/app/build/outputs/bundle" ]; then
+            mapfile -t AABS < <(find src-tauri/gen/android/app/build/outputs/bundle -type f -name '*.aab' | sort)
+            if [ "${#AABS[@]}" -gt 0 ]; then
+              echo "::error::Unexpected AAB output(s) found:"
+              printf '  %s\n' "${AABS[@]}"
+              exit 1
+            fi
+          fi
+
+          # 2. 精确定位唯一调试 APK（不依赖文件名判断签名状态）
+          mapfile -t APKS < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 APK under build/outputs/apk, found ${#APKS[@]}:"
+            printf '  %s\n' "${APKS[@]}"
+            exit 1
+          fi
+          APK_PATH="${APKS[0]}"
+          echo "Located APK: ${APK_PATH}"
+
+          # 3. 强制验签（固定版本 Build-Tools 下的 apksigner）
+          echo "=== apksigner verify ==="
+          "${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "${APK_PATH}"
+
+          # 4. 校验包名（必须为独立调试包名）与版本元数据
+          echo "=== aapt2 dump badging (package line) ==="
+          BADGING=$("${BUILD_TOOLS_DIR}/aapt2" dump badging "${APK_PATH}")
+          PKG_LINE=$(printf '%s\n' "${BADGING}" | grep -m1 '^package: ')
+          echo "${PKG_LINE}"
+
+          ACTUAL_PKG=$(printf '%s\n' "${PKG_LINE}" | sed -n "s/.*name='\([^']*\)'.*/\1/p")
+          ACTUAL_VCODE=$(printf '%s\n' "${PKG_LINE}" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
+          ACTUAL_VNAME=$(printf '%s\n' "${PKG_LINE}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+
+          echo "Package Name : ${ACTUAL_PKG}"
+          echo "Version Name : ${ACTUAL_VNAME}"
+          echo "Version Code : ${ACTUAL_VCODE}"
+
+          if [ "${ACTUAL_PKG}" != "${ANDROID_DEBUG_IDENTIFIER}" ]; then
+            echo "::error::Package name mismatch: expected '${ANDROID_DEBUG_IDENTIFIER}', got '${ACTUAL_PKG}'"
+            exit 1
+          fi
+          if [ -z "${ACTUAL_VNAME}" ] || [ -z "${ACTUAL_VCODE}" ]; then
+            echo "::error::Missing versionName or versionCode in APK metadata"
+            exit 1
+          fi
+
+          # 5. 校验原生库仅包含 arm64-v8a，不含其他多余架构
+          echo "=== Native ABI check ==="
+          mapfile -t ABIS < <(unzip -Z1 "${APK_PATH}" | grep -E '^lib/[^/]+/.+\.so$' | cut -d/ -f2 | sort -u)
+          echo "Found native ABIs: ${ABIS[*]:-<none>}"
+          if [ "${#ABIS[@]}" -ne 1 ] || [ "${ABIS[0]}" != "arm64-v8a" ]; then
+            echo "::error::Expected only 'arm64-v8a' native library, found: ${ABIS[*]:-<none>}"
+            exit 1
+          fi
+
+          echo "apk_path=${APK_PATH}" >> "${GITHUB_OUTPUT}"
+          echo "version_name=${ACTUAL_VNAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload verified ARM64 debug APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bilingual-reader-v${{ steps.verify_apk.outputs.version_name }}-arm64-debug-apk
+          path: ${{ steps.verify_apk.outputs.apk_path }}
+          retention-days: 7
+          if-no-files-found: error
