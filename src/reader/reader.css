@@ -10,16 +10,16 @@
     color 250ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-/* ---- 顶部 2px 极细阅读进度线（仅 transform: scaleX 驱动） ---- */
+/* ---- 顶部 4px 阅读进度线（仅 transform: scaleX 驱动，顶栏隐藏时保持可见） ---- */
 .reading-progress-track {
   position: fixed;
   top: 0;
   left: 0;
   right: 0;
-  height: 2px;
+  height: 4px;
   z-index: 30;
   pointer-events: none;
-  background: transparent;
+  background: color-mix(in srgb, var(--fg) 18%, var(--bg));
 }
 
 .reading-progress-fill {
@@ -27,9 +27,16 @@
   height: 100%;
   transform-origin: left center;
   transform: scaleX(0);
-  background: color-mix(in srgb, var(--fg) 42%, transparent);
+  pointer-events: none;
+  background: var(--fg);
   will-change: transform;
-  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reading-progress-fill {
+    transition: none;
+  }
 }
 
 .reader-bar {

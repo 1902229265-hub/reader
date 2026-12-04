@@ -1,4 +1,4 @@
-export type BookFormat = 'epub' | 'txt' | 'html' | 'docx';
+export type BookFormat = 'epub' | 'txt' | 'fb2' | 'rtf' | 'pdf' | 'mobi';
 
 export interface ChapterMeta {
   id: string;

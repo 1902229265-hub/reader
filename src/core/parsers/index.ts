@@ -1,15 +1,246 @@
+import JSZip from 'jszip';
+import type { BookFormat } from '../types';
 import { parseEpub } from './epub';
+import { parseFb2 } from './fb2';
+import { parseRtf } from './rtf';
+import { parseTxt } from './txt';
 import type { ParsedBook } from './types';
 
 export type { ParsedBook } from './types';
 
-/** 按扩展名选择解析器。后续支持 TXT / HTML / DOCX 时在这里加分支 */
+const MB = 1024 * 1024;
+
+/**
+ * 阶段 1 开放导入的扩展名单一数据源。
+ * 书架的文件选择框 accept 与拖放过滤统一从此常量读取。
+ */
+export const SUPPORTED_EXTENSIONS = ['.epub', '.txt', '.fb2', '.fb2.zip', '.rtf'] as const;
+
+export const ACCEPT_FILE_TYPES = SUPPORTED_EXTENSIONS.join(',');
+
+/** 各格式单文件大小上限（字节） */
+export const FORMAT_MAX_BYTES: Record<BookFormat, number> = {
+  txt: 30 * MB,
+  rtf: 30 * MB,
+  fb2: 50 * MB,
+  epub: 150 * MB,
+  pdf: 150 * MB,
+  mobi: 100 * MB,
+};
+
+/** 明显是非文本格式的扩展名：魔数未命中已知电子书格式时直接拒绝，不回退按 TXT 解析 */
+const REJECTED_NON_TEXT_EXTENSIONS = new Set([
+  'docx',
+  'doc',
+  'xlsx',
+  'xls',
+  'pptx',
+  'ppt',
+  'jpg',
+  'jpeg',
+  'png',
+  'gif',
+  'webp',
+  'bmp',
+  'ico',
+  'svg',
+  'tif',
+  'tiff',
+  'avif',
+  'mp3',
+  'mp4',
+  'wav',
+  'flac',
+  'ogg',
+  'm4a',
+  'avi',
+  'mkv',
+  'mov',
+  'wmv',
+  'webm',
+  'exe',
+  'dll',
+  'msi',
+  'dmg',
+  'pkg',
+  'apk',
+  'iso',
+  'rar',
+  '7z',
+  'tar',
+  'gz',
+  'bz2',
+  'xz',
+  'bin',
+  'wasm',
+  'sqlite',
+  'db',
+  'pdf',
+  'mobi',
+  'azw',
+  'azw3',
+  'kf8',
+]);
+
+/** 根据文件名判断是否在当前阶段支持的扩展名清单中（用于拖放过滤） */
+export function isSupportedBookFile(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  return SUPPORTED_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+function getFileExtension(fileName: string): string {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.fb2.zip')) return 'fb2.zip';
+  const dot = lower.lastIndexOf('.');
+  return dot >= 0 ? lower.slice(dot + 1) : '';
+}
+
+function hasAsciiAt(bytes: Uint8Array, offset: number, ascii: string): boolean {
+  if (offset < 0 || bytes.length < offset + ascii.length) return false;
+  for (let i = 0; i < ascii.length; i++) {
+    if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
+  }
+  return true;
+}
+
+function isZipHeader(bytes: Uint8Array): boolean {
+  return (
+    bytes.length >= 4 &&
+    bytes[0] === 0x50 &&
+    bytes[1] === 0x4b &&
+    (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07) &&
+    (bytes[3] === 0x04 || bytes[3] === 0x06 || bytes[3] === 0x08)
+  );
+}
+
+function startsWithRtfHeader(bytes: Uint8Array): boolean {
+  let i = 0;
+  // 跳过可选 UTF-8 BOM
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    i = 3;
+  }
+  // 跳过前导空白
+  while (i < bytes.length && i < 64 && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) {
+    i++;
+  }
+  return hasAsciiAt(bytes, i, '{\\rtf');
+}
+
+function looksLikeFb2Xml(bytes: Uint8Array): boolean {
+  const sampleLen = Math.min(bytes.length, 4096);
+  if (sampleLen < 12) return false;
+
+  let head: string;
+  if (bytes[0] === 0xff && bytes[1] === 0xfe) {
+    head = new TextDecoder('utf-16le').decode(bytes.subarray(2, sampleLen));
+  } else if (bytes[0] === 0xfe && bytes[1] === 0xff) {
+    head = new TextDecoder('utf-16be').decode(bytes.subarray(2, sampleLen));
+  } else {
+    let ascii = '';
+    for (let i = 0; i < sampleLen; i++) {
+      ascii += String.fromCharCode(bytes[i]);
+    }
+    head = ascii;
+  }
+
+  return /<FictionBook\b/i.test(head);
+}
+
+/**
+ * 结合文件头魔数与内容识别真实格式（内容优先于扩展名）：
+ * - %PDF- → pdf
+ * - 偏移 60 处为 BOOKMOBI → mobi
+ * - PK 开头（ZIP）→ 检查内部是 EPUB 还是 .fb2.zip
+ * - {\rtf 开头 → rtf
+ * - XML 且含 <FictionBook → fb2
+ * - 扩展名明显是非文本格式 → 直接拒绝
+ * - 其余按 txt
+ */
+export async function detectBookFormat(
+  buffer: ArrayBuffer,
+  fileName: string,
+): Promise<BookFormat> {
+  const bytes = new Uint8Array(buffer);
+
+  // 1. PDF
+  if (hasAsciiAt(bytes, 0, '%PDF-')) {
+    return 'pdf';
+  }
+
+  // 2. MOBI / AZW3（PDB 头部偏移 60 为 BOOKMOBI）
+  if (hasAsciiAt(bytes, 60, 'BOOKMOBI')) {
+    return 'mobi';
+  }
+
+  // 3. ZIP 类（EPUB / .fb2.zip）
+  if (isZipHeader(bytes)) {
+    let zip: JSZip;
+    try {
+      zip = await JSZip.loadAsync(buffer);
+    } catch {
+      throw new Error('压缩包已损坏，无法导入');
+    }
+    let hasEpubContainer = false;
+    let hasFb2Entry = false;
+    zip.forEach((relativePath, entry) => {
+      if (entry.dir) return;
+      const lower = relativePath.replace(/\\/g, '/').replace(/^\/+/, '').toLowerCase();
+      if (lower === 'meta-inf/container.xml') hasEpubContainer = true;
+      if (lower.endsWith('.fb2')) hasFb2Entry = true;
+    });
+    if (hasEpubContainer) return 'epub';
+    if (hasFb2Entry) return 'fb2';
+    throw new Error('暂不支持该格式');
+  }
+
+  // 4. RTF
+  if (startsWithRtfHeader(bytes)) {
+    return 'rtf';
+  }
+
+  // 5. FB2 XML
+  if (looksLikeFb2Xml(bytes)) {
+    return 'fb2';
+  }
+
+  // 6. 扩展名明显是非文本格式时直接拒绝，不回退按 TXT 解析
+  const ext = getFileExtension(fileName);
+  if (ext && REJECTED_NON_TEXT_EXTENSIONS.has(ext)) {
+    throw new Error('暂不支持该格式');
+  }
+
+  return 'txt';
+}
+
+function assertFileSize(format: BookFormat, byteLength: number): void {
+  const limit = FORMAT_MAX_BYTES[format];
+  if (byteLength > limit) {
+    const limitMb = Math.round(limit / MB);
+    throw new Error(`文件过大，${format.toUpperCase()} 格式最大支持 ${limitMb}MB`);
+  }
+}
+
+/** 统一解析入口：按真实文件内容分发，并校验体积上限 */
 export async function parseBookFile(file: File): Promise<ParsedBook> {
-  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-  switch (ext) {
+  const buffer = await file.arrayBuffer();
+  if (buffer.byteLength === 0) {
+    throw new Error('文件内容为空，无法导入');
+  }
+
+  const format = await detectBookFormat(buffer, file.name);
+  assertFileSize(format, buffer.byteLength);
+
+  switch (format) {
     case 'epub':
       return parseEpub(file);
-    default:
-      throw new Error(`暂不支持的格式：.${ext}`);
+    case 'txt':
+      return parseTxt(file, buffer);
+    case 'fb2':
+      return parseFb2(file, buffer);
+    case 'rtf':
+      return parseRtf(file, buffer);
+    case 'pdf':
+    case 'mobi':
+      throw new Error('暂不支持该格式');
   }
 }

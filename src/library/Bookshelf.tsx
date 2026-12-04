@@ -10,6 +10,7 @@ import {
 } from '../core/appearance';
 import { db } from '../core/db';
 import { deleteBook, importBookFile, listBooks } from '../core/library';
+import { ACCEPT_FILE_TYPES, isSupportedBookFile } from '../core/parsers';
 import type { Book, Progress } from '../core/types';
 import { countSavedVocab } from '../vocab/vocabStore';
 import Dropdown, { type DropdownOption } from '../reader/Dropdown';
@@ -477,10 +478,10 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
       const files = Array.from(fileList);
       if (files.length === 0 || importingRef.current) return;
 
-      const epubFiles = files.filter((f) => f.name.toLowerCase().endsWith('.epub'));
-      const skipped = files.length - epubFiles.length;
-      if (epubFiles.length === 0) {
-        showToast('仅支持导入 .epub 格式电子书', 3600);
+      const supportedFiles = files.filter((f) => isSupportedBookFile(f.name));
+      const skipped = files.length - supportedFiles.length;
+      if (supportedFiles.length === 0) {
+        showToast('暂不支持该格式', 3600);
         return;
       }
 
@@ -490,19 +491,21 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
       let existedCount = 0;
       let updatedCoverCount = 0;
       let lastTitle = '';
+      let lastImportNote: string | undefined;
       const errors: string[] = [];
 
       try {
-        for (let i = 0; i < epubFiles.length; i++) {
-          const f = epubFiles[i];
+        for (let i = 0; i < supportedFiles.length; i++) {
+          const f = supportedFiles[i];
           showToast(
-            epubFiles.length > 1
-              ? `正在导入 (${i + 1}/${epubFiles.length})：${f.name}`
+            supportedFiles.length > 1
+              ? `正在导入 (${i + 1}/${supportedFiles.length})：${f.name}`
               : `正在解析：${f.name}`,
           );
           try {
             const res = await importBookFile(f);
             lastTitle = res.book.title;
+            lastImportNote = res.importNote;
             if (res.alreadyExisted) {
               existedCount++;
               if (res.coverUpdated) updatedCoverCount++;
@@ -515,21 +518,34 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
         }
         await refresh();
 
-        if (epubFiles.length === 1 && skipped === 0 && errors.length === 0) {
+        if (supportedFiles.length === 1 && skipped === 0 && errors.length === 0) {
           if (okCount === 1) {
-            showToast(`已导入《${lastTitle}》`, 3500);
+            showToast(
+              lastImportNote
+                ? `已导入《${lastTitle}》（${lastImportNote}）`
+                : `已导入《${lastTitle}》`,
+              3800,
+            );
           } else if (updatedCoverCount === 1) {
             showToast(`《${lastTitle}》已在书架中，已更新封面`, 3500);
           } else {
             showToast(`《${lastTitle}》已在书架中`, 3500);
           }
+        } else if (supportedFiles.length === 1 && skipped === 0 && errors.length === 1) {
+          showToast(errors[0], 4500);
         } else {
           const parts: string[] = [];
-          if (okCount > 0) parts.push(`已导入 ${okCount} 本`);
+          if (okCount > 0) {
+            parts.push(
+              okCount === 1 && lastImportNote
+                ? `已导入 1 本（${lastImportNote}）`
+                : `已导入 ${okCount} 本`,
+            );
+          }
           if (existedCount > 0) parts.push(`已有 ${existedCount} 本`);
-          if (skipped > 0) parts.push(`忽略 ${skipped} 个非 EPUB 文件`);
+          if (skipped > 0) parts.push(`忽略 ${skipped} 个不支持的文件`);
           if (errors.length > 0) parts.push(`失败 ${errors.length} 本`);
-          showToast(parts.join('，'), 4200);
+          showToast(parts.join('，'), 4500);
         }
       } finally {
         importingRef.current = false;
@@ -671,7 +687,7 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
       <input
         ref={inputRef}
         type="file"
-        accept=".epub"
+        accept={ACCEPT_FILE_TYPES}
         multiple
         style={{ display: 'none' }}
         onChange={handleFileChange}
@@ -875,8 +891,8 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
             <span className="bs-empty-icon">
               <BookLineArtIcon />
             </span>
-            <span className="bs-empty-title">拖入 EPUB，或点击导入</span>
-            <span className="bs-empty-sub">支持一次导入多本电子书，全部数据仅保存在本地</span>
+            <span className="bs-empty-title">拖入电子书，或点击导入</span>
+            <span className="bs-empty-sub">支持 EPUB / TXT / FB2 / RTF，全部数据仅保存在本地</span>
           </button>
         ) : (
           <>
@@ -1009,11 +1025,14 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
                           {book.author && (
                             <span className="bs-card-author">{book.author}</span>
                           )}
-                          <span className="bs-card-progress" aria-hidden="true">
-                            <span
-                              className="bs-progress-fill"
-                              style={{ width: `${prog.percent}%` }}
-                            />
+                          <span className="bs-card-progress-row">
+                            <span className="bs-card-progress" aria-hidden="true">
+                              <span
+                                className="bs-progress-fill"
+                                style={{ width: `${prog.percent}%` }}
+                              />
+                            </span>
+                            <span className="bs-card-progress-label">{prog.label}</span>
                           </span>
                         </span>
                       </button>
@@ -1141,8 +1160,8 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
             <span className="bs-empty-icon">
               <BookLineArtIcon />
             </span>
-            <div className="bs-drop-title">松开鼠标导入 EPUB 电子书</div>
-            <div className="bs-drop-sub">支持同时拖入多个 .epub 文件</div>
+            <div className="bs-drop-title">松开鼠标导入电子书</div>
+            <div className="bs-drop-sub">支持同时拖入多个 EPUB / TXT / FB2 / RTF 文件</div>
           </div>
         </div>
       )}

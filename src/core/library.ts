@@ -6,6 +6,7 @@ export interface ImportResult {
   book: Book;
   alreadyExisted: boolean;
   coverUpdated?: boolean;
+  importNote?: string;
 }
 
 /** 解析并存入本地数据库。同一本书（文件内容相同）不会重复导入 */
@@ -14,7 +15,7 @@ export async function importBookFile(file: File): Promise<ImportResult> {
 
   const existing = await db.books.get(parsed.book.id);
   if (existing) {
-    // 重新导入同一本 EPUB 时，若解析到了封面则更新 cover（保留原有章节与阅读进度）
+    // 重新导入同一本书时，若解析到了封面则更新 cover（保留原有章节与阅读进度）
     if (parsed.book.cover && existing.cover !== parsed.book.cover) {
       await db.books.update(existing.id, { cover: parsed.book.cover });
       return {
@@ -30,7 +31,11 @@ export async function importBookFile(file: File): Promise<ImportResult> {
     await db.books.add(parsed.book);
     await db.chapters.bulkAdd(parsed.chapters);
   });
-  return { book: parsed.book, alreadyExisted: false };
+  return {
+    book: parsed.book,
+    alreadyExisted: false,
+    ...(parsed.importNote ? { importNote: parsed.importNote } : {}),
+  };
 }
 
 /** 书架：最近导入的在前 */

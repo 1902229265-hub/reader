@@ -1,26 +1,21 @@
 import JSZip from 'jszip';
-import DOMPurify from 'dompurify';
 import type { Book, Chapter, ChapterMeta, Paragraph } from '../types';
+import {
+  COVER_MIN_SIDE,
+  IMAGE_MIME,
+  MAX_IMAGE_BYTES,
+  cyrb53,
+  decodeAndCompressCover,
+  norm,
+  sanitizeHtml,
+  sha256Hex,
+  type DecodedCover,
+} from './common';
 import type { ParsedBook } from './types';
 
 /* ------------------------------------------------------------------ */
 /* 常量                                                                */
 /* ------------------------------------------------------------------ */
-
-/** 单张图片超过这个大小就丢弃（图片会以 data URI 形式内嵌，避免撑爆内存） */
-const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
-/** 封面压缩目标最大宽度（px）与质量 */
-const COVER_MAX_WIDTH = 400;
-const COVER_QUALITY = 0.82;
-
-const IMAGE_MIME: Record<string, string> = {
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  png: 'image/png',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  svg: 'image/svg+xml',
-};
 
 /** 整体当作一个段落、不再往里拆的元素 */
 const ATOMIC_TAGS = new Set(['table', 'pre', 'figure', 'ul', 'ol', 'dl']);
@@ -44,28 +39,9 @@ const SKIP_TAGS = new Set(['script', 'style', 'nav', 'svg', 'hr', 'br', 'head', 
 const BLOCK_SELECTOR =
   'p,h1,h2,h3,h4,h5,h6,div,section,article,aside,blockquote,ul,ol,dl,table,pre,figure';
 
-const ALLOWED_TAGS = [
-  'p', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'div', 'span', 'section',
-  'article', 'aside', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'thead', 'tbody',
-  'tfoot', 'tr', 'th', 'td', 'caption', 'pre', 'code', 'figure', 'figcaption', 'img',
-  'a', 'em', 'strong', 'b', 'i', 'u', 's', 'sub', 'sup', 'small', 'br', 'ruby', 'rt',
-  'rp', 'cite', 'q', 'abbr', 'mark', 'del', 'ins',
-];
-const ALLOWED_ATTR = ['href', 'src', 'alt', 'title', 'colspan', 'rowspan'];
-
-// 外部链接一律新窗口打开，避免点击后离开阅读器
-DOMPurify.addHook('afterSanitizeAttributes', (node) => {
-  if (node.tagName === 'A' && node.hasAttribute('href')) {
-    node.setAttribute('target', '_blank');
-    node.setAttribute('rel', 'noopener noreferrer');
-  }
-});
-
 /* ------------------------------------------------------------------ */
 /* 小工具                                                              */
 /* ------------------------------------------------------------------ */
-
-const norm = (s: string | null | undefined): string => (s ?? '').replace(/\s+/g, ' ').trim();
 
 function safeDecode(s: string): string {
   try {
@@ -73,29 +49,6 @@ function safeDecode(s: string): string {
   } catch {
     return s;
   }
-}
-
-/** 同步的 53 位哈希（cyrb53），用作段落缓存键 */
-function cyrb53(str: string, seed = 0): string {
-  let h1 = 0xdeadbeef ^ seed;
-  let h2 = 0x41c6ce57 ^ seed;
-  for (let i = 0; i < str.length; i++) {
-    const ch = str.charCodeAt(i);
-    h1 = Math.imul(h1 ^ ch, 2654435761);
-    h2 = Math.imul(h2 ^ ch, 1597334677);
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507);
-  h1 ^= Math.imul(h2 ^ (h2 >>> 13), 3266489909);
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507);
-  h2 ^= Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(16);
-}
-
-async function sha256Hex(buf: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', buf);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, '0'))
-    .join('');
 }
 
 /** 把 href 按所在文件的路径解析成 zip 内的规范相对路径（统一正斜杠、去掉 #锚点/?查询/前导斜杠并解码） */
@@ -236,83 +189,6 @@ function isImageManifestItem(item: ManifestItem): boolean {
   if (item.mediaType.toLowerCase().startsWith('image/')) return true;
   const ext = item.href.split('.').pop()?.toLowerCase() ?? '';
   return ext in IMAGE_MIME;
-}
-
-const COVER_MIN_SIDE = 120;
-const COVER_FALLBACK_MAX_BYTES = 1.5 * 1024 * 1024;
-
-interface DecodedCover {
-  dataUrl: string;
-  width: number;
-  height: number;
-}
-
-function blobToDataUrl(blob: Blob): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : undefined);
-    reader.onerror = () => resolve(undefined);
-    reader.readAsDataURL(blob);
-  });
-}
-
-/** 将封面图片 Blob 解码并用 Canvas 等比压缩；压缩失败时降级用 FileReader 直接转 Data URL（< 1.5MB） */
-async function decodeAndCompressCover(blob: Blob): Promise<DecodedCover | undefined> {
-  if (typeof document === 'undefined') return undefined;
-  let url: string | null = null;
-  let natW = 0;
-  let natH = 0;
-  try {
-    const img = new Image();
-    url = URL.createObjectURL(blob);
-    await new Promise<void>((resolve, reject) => {
-      img.onload = () => resolve();
-      img.onerror = () => reject(new Error('Image decode failed'));
-      img.src = url!;
-    });
-
-    natW = img.naturalWidth;
-    natH = img.naturalHeight;
-    if (natW <= 0 || natH <= 0) {
-      throw new Error(`Invalid image dimensions: ${natW}x${natH}`);
-    }
-
-    const scale = natW > COVER_MAX_WIDTH ? COVER_MAX_WIDTH / natW : 1;
-    const targetW = Math.max(1, Math.round(natW * scale));
-    const targetH = Math.max(1, Math.round(natH * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = targetW;
-    canvas.height = targetH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) {
-      throw new Error('Canvas 2D context unavailable');
-    }
-
-    ctx.drawImage(img, 0, 0, targetW, targetH);
-
-    const webp = canvas.toDataURL('image/webp', COVER_QUALITY);
-    const dataUrl = webp.startsWith('data:image/webp')
-      ? webp
-      : canvas.toDataURL('image/jpeg', COVER_QUALITY);
-
-    return { dataUrl, width: natW, height: natH };
-  } catch (err) {
-    console.warn('[epub-cover] Canvas 压缩失败，尝试降级 FileReader：', err);
-    if (blob.size > 0 && blob.size <= COVER_FALLBACK_MAX_BYTES) {
-      const rawUrl = await blobToDataUrl(blob);
-      if (rawUrl) {
-        return {
-          dataUrl: rawUrl,
-          width: natW || COVER_MIN_SIDE,
-          height: natH || COVER_MIN_SIDE,
-        };
-      }
-    }
-    return undefined;
-  } finally {
-    if (url) URL.revokeObjectURL(url);
-  }
 }
 
 async function readCoverFromEntry(
@@ -602,10 +478,7 @@ function toParagraph(el: Element, chapterId: string, index: number): Paragraph |
     if (!/^https?:/i.test(href)) a.removeAttribute('href');
   }
 
-  const html = DOMPurify.sanitize(clone.outerHTML, {
-    ALLOWED_TAGS,
-    ALLOWED_ATTR,
-  });
+  const html = sanitizeHtml(clone.outerHTML);
   if (!html.trim()) return null;
 
   return {

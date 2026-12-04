@@ -4,4 +4,6 @@ import type { Book, Chapter } from '../types';
 export interface ParsedBook {
   book: Book;
   chapters: Chapter[];
+  /** 可选的导入附加说明（例如 TXT 自动识别到的编码） */
+  importNote?: string;
 }

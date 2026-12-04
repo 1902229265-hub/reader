@@ -25,6 +25,13 @@ registerHooks({
           shortCircuit: true,
         };
       }
+      const indexTsCandidate = path.resolve(parentDir, specifier, 'index.ts');
+      if (fs.existsSync(indexTsCandidate)) {
+        return {
+          url: pathToFileURL(indexTsCandidate).href,
+          shortCircuit: true,
+        };
+      }
     }
     return nextResolve(specifier, context);
   },
