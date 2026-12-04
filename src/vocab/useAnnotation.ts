@@ -1,17 +1,21 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import { db } from '../core/db';
 import type { Paragraph } from '../core/types';
+import type { TranslationProvider } from '../reader/useReaderSettings';
 import { DEFAULT_DEEPSEEK_MODEL } from '../translate/deepseek';
 import {
   DEFAULT_TARGET_LANG,
   getTranslatorStatus,
+  GOOGLE_MODEL_KEY,
   subscribeTranslatorStatus,
   type TranslatePriority,
 } from '../translate/translator';
 import { shouldSkipVocabParagraph, type VocabLevel } from './annotate';
 import {
   cancelAllGlosses,
+  GOOGLE_WORD_ONLY_SENTENCE_HASH,
   hashSentence,
+  isMidSentenceProperNoun,
   requestGlosses,
   type GlossResult,
 } from './glossary';
@@ -34,6 +38,7 @@ const LOADING_STATE: ParagraphAnnotationState = { status: 'loading' };
 const DONE_EMPTY_STATE: ParagraphAnnotationState = { status: 'done', html: null, words: null };
 
 const FAILURE_COOLDOWN_MS = 30_000;
+const MAX_GOOGLE_NEW_WORDS_PER_PASS = 8;
 
 interface ActiveAnnotationRequest {
   controller: AbortController;
@@ -49,20 +54,57 @@ const invalidationListeners = new Set<() => void>();
 
 let sessionEpoch = 0;
 let nextRequestId = 1;
+let activeAnnotationProvider: TranslationProvider = 'none';
 
 let cachedKnownLemmas: Set<string> | null = null;
 let knownLemmasPromise: Promise<Set<string>> | null = null;
 
-function makeConfigSuffix(level: VocabLevel, customFreqThreshold: number): string {
-  return `${level}\0${level === 'custom' ? customFreqThreshold : 0}`;
+export function getActiveAnnotationEngineKey(
+  provider: TranslationProvider = activeAnnotationProvider,
+): string {
+  if (provider === 'google') return GOOGLE_MODEL_KEY;
+  if (provider === 'ai') return DEFAULT_DEEPSEEK_MODEL;
+  return 'none';
+}
+
+export function setActiveAnnotationProvider(provider: TranslationProvider): boolean {
+  if (activeAnnotationProvider === provider) return false;
+  activeAnnotationProvider = provider;
+  sessionEpoch++;
+  for (const [key, req] of Array.from(activeRequests.entries())) {
+    req.controller.abort();
+    activeRequests.delete(key);
+  }
+  cancelAllGlosses();
+  cooldownUntil.clear();
+  return true;
+}
+
+function makeConfigSuffix(
+  level: VocabLevel,
+  customFreqThreshold: number,
+  engineKey: string,
+): string {
+  return `${level}\0${level === 'custom' ? customFreqThreshold : 0}\0${engineKey}`;
 }
 
 export function makeAnnotationKey(
   hash: string,
   level: VocabLevel,
   customFreqThreshold: number,
+  engineKey: string = getActiveAnnotationEngineKey(),
 ): string {
-  return `${hash}\0${makeConfigSuffix(level, customFreqThreshold)}`;
+  return `${hash}\0${makeConfigSuffix(level, customFreqThreshold, engineKey)}`;
+}
+
+export function getAnnotationStateForTests(
+  hash: string,
+  level: VocabLevel,
+  customFreqThreshold: number,
+  engineKey?: string,
+): ParagraphAnnotationState {
+  const key = makeAnnotationKey(hash, level, customFreqThreshold, engineKey);
+  return states.get(key) ?? IDLE_STATE;
 }
 
 function notify(key: string): void {
@@ -99,9 +141,9 @@ function loadKnownLemmasCached(): Promise<Set<string>> {
   return knownLemmasPromise;
 }
 
-// 引擎熔断时，中止所有在途注释请求并复位 loading 状态
-subscribeTranslatorStatus((status) => {
-  if (status.state !== 'blocked') return;
+// 仅当当前激活引擎熔断时，中止在途注释请求并复位 loading 状态
+subscribeTranslatorStatus((status, provider) => {
+  if (status.state !== 'blocked' || provider !== activeAnnotationProvider) return;
   for (const [key, req] of Array.from(activeRequests.entries())) {
     req.controller.abort();
     activeRequests.delete(key);
@@ -124,8 +166,9 @@ export function useParagraphAnnotation(
   hash: string,
   level: VocabLevel,
   customFreqThreshold: number,
+  engineKey?: string,
 ): ParagraphAnnotationState {
-  const key = makeAnnotationKey(hash, level, customFreqThreshold);
+  const key = makeAnnotationKey(hash, level, customFreqThreshold, engineKey);
 
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
@@ -173,9 +216,12 @@ export function requestParagraphAnnotation(
   level: VocabLevel,
   customFreqThreshold: number,
 ): void {
-  if (getTranslatorStatus().state === 'blocked') return;
+  const provider = activeAnnotationProvider;
+  if (provider === 'none') return;
+  if (getTranslatorStatus(provider).state === 'blocked') return;
 
-  const key = makeAnnotationKey(paragraph.hash, level, customFreqThreshold);
+  const engineKey = getActiveAnnotationEngineKey(provider);
+  const key = makeAnnotationKey(paragraph.hash, level, customFreqThreshold, engineKey);
   const current = states.get(key);
   if (current?.status === 'done') return;
 
@@ -233,11 +279,11 @@ export function requestParagraphAnnotation(
       }
 
       // 先批量查 IndexedDB glosses 缓存；全命中则不走网络
-      const model = DEFAULT_DEEPSEEK_MODEL;
+      const model = provider === 'google' ? GOOGLE_MODEL_KEY : DEFAULT_DEEPSEEK_MODEL;
       const targetLang = DEFAULT_TARGET_LANG;
       const cacheKeys: Array<[string, string, string, string]> = targets.map((t) => [
         t.lemma,
-        hashSentence(t.sentence),
+        provider === 'google' ? GOOGLE_WORD_ONLY_SENTENCE_HASH : hashSentence(t.sentence),
         model,
         targetLang,
       ]);
@@ -249,6 +295,14 @@ export function requestParagraphAnnotation(
       const missingIndices: number[] = [];
 
       for (let i = 0; i < targets.length; i++) {
+        const t = targets[i];
+        if (
+          provider === 'google' &&
+          isMidSentenceProperNoun(t.surface, t.sentence, t.wordStartInSentence)
+        ) {
+          finalGlosses[i] = { lemma: t.lemma, pos: '', meaning: '', skip: true };
+          continue;
+        }
         const rec = cachedRecords[i];
         if (rec) {
           finalGlosses[i] = {
@@ -262,22 +316,30 @@ export function requestParagraphAnnotation(
         }
       }
 
-      if (missingIndices.length > 0) {
-        if (getTranslatorStatus().state === 'blocked') {
+      // Google 模式下限制单次处理的新词上限，超出部分留待下次滚动再查
+      const toFetchIndices =
+        provider === 'google'
+          ? missingIndices.slice(0, MAX_GOOGLE_NEW_WORDS_PER_PASS)
+          : missingIndices;
+
+      if (toFetchIndices.length > 0) {
+        if (getTranslatorStatus(provider).state === 'blocked') {
           activeRequests.delete(key);
           setState(key, IDLE_STATE);
           return;
         }
 
         const latestPriority = activeRequests.get(key)?.priority ?? priority;
-        const missingInputs = missingIndices.map((idx) => ({
+        const missingInputs = toFetchIndices.map((idx) => ({
           surface: targets[idx].surface,
           lemma: targets[idx].lemma,
           sentence: targets[idx].sentence,
+          wordStartInSentence: targets[idx].wordStartInSentence,
           signal: controller.signal,
         }));
 
         const fetched = await requestGlosses(missingInputs, {
+          provider,
           targetLang,
           model,
           priority: latestPriority,
@@ -286,8 +348,8 @@ export function requestParagraphAnnotation(
 
         if (!isStillCurrent() || controller.signal.aborted) return;
 
-        for (let i = 0; i < missingIndices.length; i++) {
-          finalGlosses[missingIndices[i]] = fetched[i];
+        for (let i = 0; i < toFetchIndices.length; i++) {
+          finalGlosses[toFetchIndices[i]] = fetched[i];
         }
       }
 
@@ -304,7 +366,7 @@ export function requestParagraphAnnotation(
       activeRequests.delete(key);
 
       const isAbort = err instanceof Error && err.name === 'AbortError';
-      if (isAbort || getTranslatorStatus().state === 'blocked') {
+      if (isAbort || getTranslatorStatus(provider).state === 'blocked') {
         setState(key, IDLE_STATE);
         return;
       }
@@ -344,12 +406,13 @@ export function cancelActiveAnnotations(): void {
   cancelAllGlosses();
 }
 
-/** 英语水平或自定义阈值变化时，清除旧配置对应的标注结果 */
+/** 英语水平、自定义阈值或翻译引擎变化时，清除旧配置对应的标注结果 */
 export function clearAnnotationsForOtherConfigs(
   level: VocabLevel,
   customFreqThreshold: number,
+  engineKey: string = getActiveAnnotationEngineKey(),
 ): void {
-  const keepSuffix = `\0${makeConfigSuffix(level, customFreqThreshold)}`;
+  const keepSuffix = `\0${makeConfigSuffix(level, customFreqThreshold, engineKey)}`;
   for (const [key, req] of Array.from(activeRequests.entries())) {
     if (!key.endsWith(keepSuffix)) {
       req.controller.abort();
@@ -419,7 +482,9 @@ export async function refreshMountedAnnotations(
   const [wordlist, knownLemmas] = await Promise.all([loadWordlist(), loadKnownLemmasCached()]);
   if (myEpoch !== sessionEpoch) return;
 
-  const model = DEFAULT_DEEPSEEK_MODEL;
+  const provider = activeAnnotationProvider;
+  if (provider === 'none') return;
+  const model = provider === 'google' ? GOOGLE_MODEL_KEY : DEFAULT_DEEPSEEK_MODEL;
   const targetLang = DEFAULT_TARGET_LANG;
   const pendingUpdates: Array<{ key: string; next: ParagraphAnnotationState }> = [];
 
@@ -447,7 +512,7 @@ export async function refreshMountedAnnotations(
 
     const cacheKeys: Array<[string, string, string, string]> = targets.map((t) => [
       t.lemma,
-      hashSentence(t.sentence),
+      provider === 'google' ? GOOGLE_WORD_ONLY_SENTENCE_HASH : hashSentence(t.sentence),
       model,
       targetLang,
     ]);

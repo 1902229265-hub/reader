@@ -59,12 +59,12 @@ export default function GuideModal({ open, onClose }: GuideModalProps) {
           </section>
 
           <section className="guide-section">
-            <h3>2. 翻译源与 AI 配置</h3>
+            <h3>2. 翻译服务与生词释义</h3>
             <p>
-              可直连 Google 的网络环境可使用「谷歌翻译（免费）」；国内直连环境推荐在阅读器设置中切换至「自定义 AI」→ 选择「智谱免费」（密钥页 <code>open.bigmodel.cn/usercenter/apikeys</code>）或「硅基流动免费」预设，填入 API Key 并点击「保存并应用」。注册、手机号验证、实名认证、免费额度及并发限制均以各平台当前官方规则为准。
+              在阅读器设置中可切换「Google 翻译」（无需密钥，非官方接口，可能随时失效）或「自定义 AI」（需配置密钥，支持智谱、硅基流动、DeepSeek 等）。当引擎为 Google 时，生词注释走 Google 单词释义（只发单词不发句子，无语境，质量低于自定义 AI）；需要语境释义请使用自定义 AI。
             </p>
             <p style={{ marginTop: 6 }}>
-              桌面端通过内置受约束的 AI 转发通道请求服务商；纯网页端由浏览器直连，部分不支持 CORS 的服务商可能无法在纯网页中直接调用。若本机启用了系统代理或 Fake-IP 代理，DNS 解析与出口路由受代理配置影响。
+              关于各服务的特点、智谱仅桌面版可用（网页版跨域限制）、免费额度与隐私边界，请参阅项目 <code>README.md</code> 中的「翻译服务说明」一节。
             </p>
           </section>
 

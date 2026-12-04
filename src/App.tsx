@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { requestPersistentStorage } from './core/db';
 import type { Book } from './core/types';
 import BackupPage from './library/BackupPage';
-import BookOpenTransition, { type BookOpenPayload } from './library/BookOpenTransition';
+import BookOpenTransition, { type BookTransitionPayload } from './library/BookOpenTransition';
 import Bookshelf from './library/Bookshelf';
 import type { BookOpenRect } from './library/coverTheme';
 import ContinuousReader from './reader/ContinuousReader';
@@ -16,37 +16,50 @@ type AppView =
 
 export default function App() {
   const [view, setView] = useState<AppView>({ name: 'shelf' });
-  const [opening, setOpening] = useState<BookOpenPayload | null>(null);
-  const openingRef = useRef(false);
-  const openingBookRef = useRef<Book | null>(null);
+  const [transition, setTransition] = useState<BookTransitionPayload | null>(null);
+  const transitionLockRef = useRef(false);
+  const transitionRef = useRef<BookTransitionPayload | null>(null);
 
   useEffect(() => {
     void requestPersistentStorage();
   }, []);
 
   const handleOpenBook = useCallback((book: Book, rect?: BookOpenRect) => {
-    if (openingRef.current) return;
+    if (transitionLockRef.current) return;
     if (rect && rect.width > 0 && rect.height > 0) {
-      openingRef.current = true;
-      openingBookRef.current = book;
+      transitionLockRef.current = true;
+      const payload: BookTransitionPayload = { direction: 'open', book, rect };
+      transitionRef.current = payload;
       // 阶段一（0ms–240ms）：先保持书架页显示，等待画布铺满视口后再切换阅读页
-      setOpening({ book, rect });
+      setTransition(payload);
       return;
     }
     setView({ name: 'reader', book });
   }, []);
 
+  const handleCloseBook = useCallback((book: Book): boolean => {
+    if (transitionLockRef.current) return false;
+    transitionLockRef.current = true;
+    const payload: BookTransitionPayload = { direction: 'close', book };
+    transitionRef.current = payload;
+    setTransition(payload);
+    return true;
+  }, []);
+
   const handleTransitionCovered = useCallback(() => {
-    const book = openingBookRef.current;
-    if (book) {
-      setView({ name: 'reader', book });
+    const current = transitionRef.current;
+    if (!current) return;
+    if (current.direction === 'open') {
+      setView({ name: 'reader', book: current.book });
+    } else {
+      setView({ name: 'shelf' });
     }
   }, []);
 
   const handleTransitionDone = useCallback(() => {
-    openingRef.current = false;
-    openingBookRef.current = null;
-    setOpening(null);
+    transitionLockRef.current = false;
+    transitionRef.current = null;
+    setTransition(null);
   }, []);
 
   return (
@@ -55,11 +68,7 @@ export default function App() {
         <ContinuousReader
           key={view.book.id}
           book={view.book}
-          onClose={() => {
-            openingRef.current = false;
-            setOpening(null);
-            setView({ name: 'shelf' });
-          }}
+          onClose={() => handleCloseBook(view.book)}
         />
       )}
 
@@ -70,14 +79,19 @@ export default function App() {
       {view.name === 'shelf' && (
         <Bookshelf
           onOpen={handleOpenBook}
-          onOpenVocab={() => setView({ name: 'vocab' })}
-          onOpenBackup={() => setView({ name: 'backup' })}
+          onOpenVocab={() => {
+            if (!transitionLockRef.current) setView({ name: 'vocab' });
+          }}
+          onOpenBackup={() => {
+            if (!transitionLockRef.current) setView({ name: 'backup' });
+          }}
         />
       )}
 
-      {opening && (
+      {transition && (
         <BookOpenTransition
-          payload={opening}
+          key={`${transition.direction}:${transition.book.id}`}
+          payload={transition}
           onCovered={handleTransitionCovered}
           onDone={handleTransitionDone}
         />

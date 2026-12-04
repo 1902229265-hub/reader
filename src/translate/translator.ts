@@ -1,6 +1,9 @@
 import { db, getSetting } from '../core/db';
 import type { Paragraph } from '../core/types';
-import type { TranslationProvider } from '../reader/useReaderSettings';
+import type {
+  ActiveTranslationProvider,
+  TranslationProvider,
+} from '../reader/useReaderSettings';
 import {
   chatCompletion,
   DeepSeekHttpError,
@@ -27,7 +30,7 @@ export interface TranslateOptions {
 }
 
 export function getModelForProvider(
-  provider: TranslationProvider,
+  provider: ActiveTranslationProvider,
   customModel?: string,
 ): string {
   if (provider === 'google') return GOOGLE_MODEL_KEY;
@@ -38,7 +41,10 @@ export type TranslatorStatus =
   | { state: 'ok' }
   | { state: 'blocked'; reason: string; statusCode?: number };
 
-export type TranslatorStatusListener = (status: TranslatorStatus) => void;
+export type TranslatorStatusListener = (
+  status: TranslatorStatus,
+  provider: ActiveTranslationProvider,
+) => void;
 
 const MAX_CONCURRENCY = 2;
 const MAX_FREE_CONCURRENCY = 1;
@@ -93,7 +99,7 @@ interface Waiter {
 interface InflightEntry {
   dedupeKey: string;
   paragraph: Paragraph;
-  provider: TranslationProvider;
+  provider: ActiveTranslationProvider;
   targetLang: string;
   model: string;
   priority: TranslatePriority;
@@ -101,18 +107,27 @@ interface InflightEntry {
   waiters: Set<Waiter>;
 }
 
+interface EngineBreakerState {
+  status: TranslatorStatus;
+  consecutiveFailures: number;
+  lastSwitchResetAt: number;
+}
+
 const inflight = new Map<string, InflightEntry>();
 const pending: InflightEntry[] = [];
-const activeControllers = new Set<AbortController>();
+const activeControllers = new Map<AbortController, ActiveTranslationProvider>();
 const statusListeners = new Set<TranslatorStatusListener>();
+
+const engineBreakers: Record<ActiveTranslationProvider, EngineBreakerState> = {
+  google: { status: { state: 'ok' }, consecutiveFailures: 0, lastSwitchResetAt: 0 },
+  ai: { status: { state: 'ok' }, consecutiveFailures: 0, lastSwitchResetAt: 0 },
+};
 
 let activeCount = 0;
 let activeFreeCount = 0;
 let lastFreeRequestAt = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let cancelEpoch = 0;
-let consecutiveFailures = 0;
-let currentStatus: TranslatorStatus = { state: 'ok' };
 
 function createAbortError(message = '翻译请求已取消'): Error {
   const err = new Error(message);
@@ -139,14 +154,17 @@ function makeDedupeKey(hash: string, targetLang: string, model: string): string 
   return `${hash}\0${targetLang}\0${model}`;
 }
 
-function notifyStatus(): void {
+function notifyStatus(provider: ActiveTranslationProvider): void {
+  const status = engineBreakers[provider].status;
   for (const listener of statusListeners) {
-    listener(currentStatus);
+    listener(status, provider);
   }
 }
 
-export function getTranslatorStatus(): TranslatorStatus {
-  return currentStatus;
+export function getTranslatorStatus(
+  provider: ActiveTranslationProvider = 'ai',
+): TranslatorStatus {
+  return engineBreakers[provider].status;
 }
 
 export function subscribeTranslatorStatus(listener: TranslatorStatusListener): () => void {
@@ -156,19 +174,43 @@ export function subscribeTranslatorStatus(listener: TranslatorStatusListener): (
   };
 }
 
-export function resetTranslator(): void {
-  consecutiveFailures = 0;
-  if (currentStatus.state === 'ok') return;
-  currentStatus = { state: 'ok' };
-  notifyStatus();
+export function resetTranslator(
+  provider?: ActiveTranslationProvider,
+  options?: { cooldownMs?: number },
+): boolean {
+  const targets: ActiveTranslationProvider[] = provider ? [provider] : ['google', 'ai'];
+  const cooldownMs = options?.cooldownMs ?? 0;
+  const now = Date.now();
+  let didReset = false;
+
+  for (const target of targets) {
+    const breaker = engineBreakers[target];
+    if (cooldownMs > 0 && breaker.lastSwitchResetAt > 0 && now - breaker.lastSwitchResetAt < cooldownMs) {
+      continue;
+    }
+    breaker.lastSwitchResetAt = cooldownMs > 0 ? now : 0;
+    breaker.consecutiveFailures = 0;
+    didReset = true;
+    if (breaker.status.state !== 'ok') {
+      breaker.status = { state: 'ok' };
+      notifyStatus(target);
+    }
+  }
+  return didReset;
 }
 
-export function getConsecutiveFailuresForTests(): number {
-  return consecutiveFailures;
+export function getConsecutiveFailuresForTests(
+  provider: ActiveTranslationProvider = 'ai',
+): number {
+  return engineBreakers[provider].consecutiveFailures;
 }
 
-function recordSuccess(): void {
-  consecutiveFailures = 0;
+export function recordEngineSuccess(provider: ActiveTranslationProvider): void {
+  engineBreakers[provider].consecutiveFailures = 0;
+}
+
+function recordSuccess(provider: ActiveTranslationProvider): void {
+  recordEngineSuccess(provider);
 }
 
 function isCountableServiceFailure(err: unknown): boolean {
@@ -187,53 +229,64 @@ function isCountableServiceFailure(err: unknown): boolean {
       msg.includes('网络') ||
       msg.includes('无法连接') ||
       msg.includes('暂时不可用') ||
+      msg.includes('当前翻译服务不可用') ||
       msg.includes('读取服务商响应失败')
     );
   }
   return false;
 }
 
-function recordFailureAndMaybeTrip(err: unknown): void {
+function recordFailureAndMaybeTrip(err: unknown, provider: ActiveTranslationProvider): void {
   if (isAbortError(err)) return;
-  if (isFatalError(err)) {
-    tripBreaker(err.status, err.message);
+  if (provider === 'ai' && isFatalError(err)) {
+    tripBreaker(err.status, err.message, 'ai');
     return;
   }
   if (
+    provider === 'google' &&
     err instanceof FreeTranslateHttpError &&
     (err.status === 401 || err.status === 403 || err.status === 404 || err.status === 429)
   ) {
-    tripBreaker(err.status, err.message);
+    tripBreaker(err.status, err.message, 'google');
     return;
   }
   if (!isCountableServiceFailure(err)) return;
 
-  consecutiveFailures++;
-  if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+  const breaker = engineBreakers[provider];
+  breaker.consecutiveFailures++;
+  if (breaker.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
     const reason = err instanceof Error ? err.message : '连续多次请求失败，已暂停翻译';
     const statusCode =
       err instanceof DeepSeekHttpError || err instanceof FreeTranslateHttpError ? err.status : 0;
-    tripBreaker(statusCode, reason);
+    tripBreaker(statusCode, reason, provider);
   }
 }
 
-export function tripBreaker(statusCode: number, reason: string): void {
-  currentStatus = { state: 'blocked', reason, statusCode };
-  notifyStatus();
+export function recordEngineFailure(err: unknown, provider: ActiveTranslationProvider): void {
+  recordFailureAndMaybeTrip(err, provider);
+}
 
-  if (flushTimer !== null) {
-    clearTimeout(flushTimer);
-    flushTimer = null;
-  }
+export function tripBreaker(
+  statusCode: number,
+  reason: string,
+  provider: ActiveTranslationProvider = 'ai',
+): void {
+  engineBreakers[provider].status = { state: 'blocked', reason, statusCode };
+  notifyStatus(provider);
 
   const err = new Error(reason);
-  const queued = pending.splice(0, pending.length);
-  for (const entry of queued) {
-    rejectEntry(entry, err);
+  // 仅清理该引擎排队中的条目与在途请求，绝不影响另一引擎
+  for (let i = pending.length - 1; i >= 0; i--) {
+    if (pending[i].provider === provider) {
+      const [removed] = pending.splice(i, 1);
+      rejectEntry(removed, err);
+    }
   }
 
-  for (const controller of activeControllers) {
-    controller.abort();
+  for (const [controller, ctrlProvider] of Array.from(activeControllers.entries())) {
+    if (ctrlProvider === provider) {
+      controller.abort();
+    }
   }
 }
 
@@ -398,7 +451,6 @@ function attachWaiter(entry: InflightEntry, signal?: AbortSignal): Promise<strin
 }
 
 function scheduleDrain(): void {
-  if (currentStatus.state === 'blocked') return;
   if (pending.length >= MAX_BATCH_SIZE) {
     if (flushTimer !== null) {
       clearTimeout(flushTimer);
@@ -415,17 +467,19 @@ function scheduleDrain(): void {
   }
 }
 
+function canRunEntry(item: InflightEntry): boolean {
+  if (engineBreakers[item.provider].status.state === 'blocked') return false;
+  if (item.provider !== 'ai' && activeFreeCount >= MAX_FREE_CONCURRENCY) return false;
+  return true;
+}
+
 function takeNextBatch(): InflightEntry[] {
   if (pending.length === 0) return [];
 
-  // 优先从高优先级任务开始取批；若免费引擎已在并发上限则跳过免费任务
-  let firstIdx = pending.findIndex(
-    (item) => item.priority === 'high' && (item.provider === 'ai' || activeFreeCount < MAX_FREE_CONCURRENCY),
-  );
+  // 优先从高优先级且未熔断的任务开始取批
+  let firstIdx = pending.findIndex((item) => item.priority === 'high' && canRunEntry(item));
   if (firstIdx === -1) {
-    firstIdx = pending.findIndex(
-      (item) => item.provider === 'ai' || activeFreeCount < MAX_FREE_CONCURRENCY,
-    );
+    firstIdx = pending.findIndex((item) => canRunEntry(item));
   }
   if (firstIdx === -1) return [];
 
@@ -460,8 +514,6 @@ function takeNextBatch(): InflightEntry[] {
 }
 
 function drain(): void {
-  if (currentStatus.state === 'blocked') return;
-
   while (activeCount < MAX_CONCURRENCY && pending.length > 0) {
     const batch = takeNextBatch();
     if (batch.length === 0) break;
@@ -612,8 +664,9 @@ async function translateSingleEntry(
     inflight.delete(entry.dedupeKey);
     return;
   }
-  if (currentStatus.state === 'blocked') {
-    rejectEntry(entry, new Error(currentStatus.reason));
+  const status = engineBreakers[entry.provider].status;
+  if (status.state === 'blocked') {
+    rejectEntry(entry, new Error(status.reason));
     return;
   }
 
@@ -645,17 +698,17 @@ async function translateSingleEntry(
     }
 
     await saveTranslation(entry.paragraph.hash, entry.targetLang, entry.model, translated);
-    recordSuccess();
+    recordSuccess(entry.provider);
     resolveEntry(entry, translated);
   } catch (err) {
-    recordFailureAndMaybeTrip(err);
+    recordFailureAndMaybeTrip(err, entry.provider);
     rejectEntry(entry, err);
   }
 }
 
 async function executeFreeEntry(entry: InflightEntry): Promise<void> {
   const controller = new AbortController();
-  activeControllers.add(controller);
+  activeControllers.set(controller, entry.provider);
 
   try {
     if (entry.waiters.size === 0) {
@@ -663,8 +716,9 @@ async function executeFreeEntry(entry: InflightEntry): Promise<void> {
       inflight.delete(entry.dedupeKey);
       return;
     }
-    if (currentStatus.state === 'blocked') {
-      rejectEntry(entry, new Error(currentStatus.reason));
+    const status = engineBreakers[entry.provider].status;
+    if (status.state === 'blocked') {
+      rejectEntry(entry, new Error(status.reason));
       return;
     }
 
@@ -693,10 +747,10 @@ async function executeFreeEntry(entry: InflightEntry): Promise<void> {
     }
 
     await saveTranslation(entry.paragraph.hash, entry.targetLang, entry.model, translated);
-    recordSuccess();
+    recordSuccess(entry.provider);
     resolveEntry(entry, translated);
   } catch (err) {
-    recordFailureAndMaybeTrip(err);
+    recordFailureAndMaybeTrip(err, entry.provider);
     rejectEntry(entry, err);
   } finally {
     if (entry.state !== 'settled') {
@@ -708,11 +762,12 @@ async function executeFreeEntry(entry: InflightEntry): Promise<void> {
 
 async function executeBatch(batch: InflightEntry[]): Promise<void> {
   const controller = new AbortController();
-  activeControllers.add(controller);
+  activeControllers.set(controller, 'ai');
 
   try {
-    if (currentStatus.state === 'blocked') {
-      const err = new Error(currentStatus.reason);
+    const status = engineBreakers.ai.status;
+    if (status.state === 'blocked') {
+      const err = new Error(status.reason);
       for (const entry of batch) rejectEntry(entry, err);
       return;
     }
@@ -767,7 +822,7 @@ async function executeBatch(batch: InflightEntry[]): Promise<void> {
         controller.signal,
       );
     } catch (err) {
-      recordFailureAndMaybeTrip(err);
+      recordFailureAndMaybeTrip(err, 'ai');
       for (const entry of batch) {
         rejectEntry(entry, err);
       }
@@ -776,7 +831,7 @@ async function executeBatch(batch: InflightEntry[]): Promise<void> {
 
     const translations = parseBatchTranslations(batchRaw, batch.length);
     if (translations) {
-      recordSuccess();
+      recordSuccess('ai');
       for (let i = 0; i < batch.length; i++) {
         const entry = batch[i];
         const translated = translations[i];
@@ -821,6 +876,10 @@ export function requestTranslation(
   paragraph: Paragraph,
   options: TranslateOptions = {},
 ): Promise<string> {
+  if (options.provider === 'none') {
+    return Promise.resolve('');
+  }
+
   if (shouldSkipTranslation(paragraph)) {
     return Promise.resolve('');
   }
@@ -829,11 +888,12 @@ export function requestTranslation(
     return Promise.reject(createAbortError());
   }
 
-  if (currentStatus.state === 'blocked') {
-    return Promise.reject(new Error(currentStatus.reason));
+  const provider: ActiveTranslationProvider = options.provider ?? 'ai';
+  const status = engineBreakers[provider].status;
+  if (status.state === 'blocked') {
+    return Promise.reject(new Error(status.reason));
   }
 
-  const provider: TranslationProvider = options.provider ?? 'ai';
   const targetLang = options.targetLang?.trim() || DEFAULT_TARGET_LANG;
   const model = getModelForProvider(provider, options.model);
   const priority: TranslatePriority = options.priority ?? 'low';
@@ -879,9 +939,9 @@ export function requestTranslation(
         return;
       }
 
-      const status = getTranslatorStatus();
-      if (status.state === 'blocked') {
-        rejectEntry(entry, new Error(status.reason));
+      const curStatus = getTranslatorStatus(provider);
+      if (curStatus.state === 'blocked') {
+        rejectEntry(entry, new Error(curStatus.reason));
         return;
       }
 
@@ -917,7 +977,7 @@ export function cancelAllTranslations(): void {
     }
   }
 
-  for (const controller of activeControllers) {
+  for (const controller of activeControllers.keys()) {
     controller.abort();
   }
   activeControllers.clear();

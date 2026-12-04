@@ -34,7 +34,7 @@ const listeners = new Map<string, Set<() => void>>();
 const activeRequests = new Map<string, ActiveRequest>();
 
 let sessionEpoch = 0;
-let activeProvider: TranslationProvider = 'google';
+let activeProvider: TranslationProvider = 'none';
 let activeModel = 'deepseek-chat';
 
 export function setActiveTranslationConfig(
@@ -82,9 +82,9 @@ function setState(hash: string, next: ParagraphTranslationState): void {
   notify(hash);
 }
 
-// 引擎熔断时，清理所有进行中/失败中的段落状态，避免在段落处显示错误重试按钮
-subscribeTranslatorStatus((status) => {
-  if (status.state !== 'blocked') return;
+// 仅当当前激活引擎熔断时，清理进行中/失败中的段落状态
+subscribeTranslatorStatus((status, provider) => {
+  if (status.state !== 'blocked' || provider !== activeProvider) return;
   for (const [hash, req] of Array.from(activeRequests.entries())) {
     req.controller.abort();
     activeRequests.delete(hash);
@@ -129,6 +129,7 @@ export function useParagraphTranslation(hash: string): ParagraphTranslationState
  * 使段落挂载时即拥有最终译文与高度。
  */
 export async function hydrateChapterTranslations(paragraphs: Paragraph[]): Promise<void> {
+  if (activeProvider === 'none') return;
   const myEpoch = sessionEpoch;
   const hashesToQuery: string[] = [];
   for (const p of paragraphs) {
@@ -155,7 +156,8 @@ export function requestParagraphTranslation(
   paragraph: Paragraph,
   priority: TranslatePriority,
 ): void {
-  if (getTranslatorStatus().state === 'blocked') return;
+  if (activeProvider === 'none') return;
+  if (getTranslatorStatus(activeProvider).state === 'blocked') return;
 
   const hash = paragraph.hash;
   const current = states.get(hash);
@@ -206,7 +208,10 @@ export function requestParagraphTranslation(
       activeRequests.delete(hash);
 
       const isAbort = err instanceof Error && err.name === 'AbortError';
-      if (isAbort || getTranslatorStatus().state === 'blocked') {
+      if (
+        isAbort ||
+        (activeProvider !== 'none' && getTranslatorStatus(activeProvider).state === 'blocked')
+      ) {
         setState(hash, IDLE_STATE);
         return;
       }
@@ -217,7 +222,8 @@ export function requestParagraphTranslation(
 }
 
 export function retryParagraphTranslation(paragraph: Paragraph): void {
-  if (getTranslatorStatus().state === 'blocked') return;
+  if (activeProvider === 'none') return;
+  if (getTranslatorStatus(activeProvider).state === 'blocked') return;
   const hash = paragraph.hash;
   if (states.get(hash)?.status === 'error') {
     setState(hash, IDLE_STATE);

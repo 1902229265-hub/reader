@@ -12,6 +12,7 @@ import { db } from '../core/db';
 import { deleteBook, importBookFile, listBooks } from '../core/library';
 import type { Book, Progress } from '../core/types';
 import { countSavedVocab } from '../vocab/vocabStore';
+import Dropdown, { type DropdownOption } from '../reader/Dropdown';
 import { getCoverPlaceholderStyle, type BookOpenRect } from './coverTheme';
 import GuideModal from './GuideModal';
 import './bookshelf.css';
@@ -25,6 +26,12 @@ interface Props {
 type FilterMode = 'all' | 'reading' | 'unread';
 type SortMode = 'recentRead' | 'recentAdded' | 'title';
 type ViewMode = 'grid' | 'list';
+
+const SORT_OPTIONS: ReadonlyArray<DropdownOption<SortMode>> = [
+  { key: 'recentRead', label: '最近阅读' },
+  { key: 'recentAdded', label: '最近添加' },
+  { key: 'title', label: '书名' },
+];
 
 interface ShelfPrefs {
   filter: FilterMode;
@@ -170,7 +177,10 @@ function AppearanceIcon({ mode }: { mode: AppearanceMode }) {
 
 function BookCover({ book, className }: { book: Book; className?: string }) {
   return (
-    <span className={`bs-cover-frame${className ? ` ${className}` : ''}`}>
+    <span
+      className={`bs-cover-frame${className ? ` ${className}` : ''}`}
+      data-book-cover={book.id}
+    >
       {book.cover ? (
         <img
           className="book-cover-img"
@@ -657,7 +667,7 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
     : null;
 
   return (
-    <div className="bookshelf-page">
+    <div className="bookshelf-page" data-shelf-ready={loaded ? 'true' : undefined}>
       <input
         ref={inputRef}
         type="file"
@@ -872,7 +882,6 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
           <>
             {showContinueSection && continueEntry && continueProgressInfo && (
               <section className="bs-continue-section" aria-label="继续阅读">
-                <h2 className="bs-section-label">继续阅读</h2>
                 <button
                   type="button"
                   className="bs-continue-card"
@@ -934,16 +943,15 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
                 </div>
 
                 <div className="bs-toolbar-right">
-                  <select
-                    className="bs-sort-select"
-                    aria-label="排序方式"
+                  <Dropdown
+                    className="bs-sort-dropdown"
+                    menuClassName="bs-sort-dropdown-menu"
+                    align="right"
+                    ariaLabel="排序方式"
                     value={prefs.sort}
-                    onChange={(e) => updatePrefs({ sort: e.target.value as SortMode })}
-                  >
-                    <option value="recentRead">最近阅读</option>
-                    <option value="recentAdded">最近添加</option>
-                    <option value="title">书名</option>
-                  </select>
+                    options={SORT_OPTIONS}
+                    onChange={(next) => updatePrefs({ sort: next })}
+                  />
 
                   <div className="bs-view-toggle" role="group" aria-label="视图切换">
                     <button

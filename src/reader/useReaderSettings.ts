@@ -5,7 +5,8 @@ import type { VocabLevel } from '../vocab/annotate';
 export type FontKey = 'serif' | 'sans' | 'system';
 export type ThemeKey = 'white' | 'sepia' | 'green' | 'dark' | 'black';
 export type TranslationMode = 'off' | 'bilingual' | 'translation';
-export type TranslationProvider = 'google' | 'ai';
+export type ActiveTranslationProvider = 'google' | 'ai';
+export type TranslationProvider = 'none' | ActiveTranslationProvider;
 export type { VocabLevel };
 
 export const FONT_STACKS: Record<FontKey, string> = {
@@ -42,14 +43,27 @@ export function resolveAiModel(model?: string): string {
   return trimmed ? trimmed : 'deepseek-chat';
 }
 
-export function resolveTranslationProvider(
-  provider: TranslationProvider | string | undefined,
-  hasApiKey: boolean,
-): TranslationProvider {
+export interface ResolveProviderInput {
+  provider?: TranslationProvider | string;
+  hasApiKey?: boolean;
+  hasBaseUrl?: boolean;
+  hasModel?: boolean;
+}
+
+/**
+ * 兼容老用户与新用户：
+ * - 已有明确 provider 保存值（google / ai / none）直接保留；
+ * - 未保存 provider 但存在任意旧翻译设置（API Key / Base URL / Model）的老用户保持 'ai'；
+ * - 本地完全没有任何翻译设置的新用户默认 'none'（未选择）。
+ */
+export function resolveTranslationProvider(input: ResolveProviderInput): TranslationProvider {
+  const { provider, hasApiKey = false, hasBaseUrl = false, hasModel = false } = input;
   if (provider === 'ai') return 'ai';
   if (provider === 'google') return 'google';
+  if (provider === 'none') return 'none';
   if (typeof provider === 'string' && provider.trim() !== '') return 'google';
-  return hasApiKey ? 'ai' : 'google';
+  if (hasApiKey || hasBaseUrl || hasModel) return 'ai';
+  return 'none';
 }
 
 interface ReaderSettings extends SettingsValues {

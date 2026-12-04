@@ -1,5 +1,9 @@
 import { db, getSetting } from '../core/db';
 import type { GlossRecord } from '../core/types';
+import type {
+  ActiveTranslationProvider,
+  TranslationProvider,
+} from '../reader/useReaderSettings';
 import {
   chatCompletion,
   DeepSeekHttpError,
@@ -8,26 +12,76 @@ import {
   SETTING_DEEPSEEK_BASE_URL,
 } from '../translate/deepseek';
 import {
+  FreeTranslateHttpError,
+  lookupGoogleWordGloss,
+} from '../translate/freeProviders';
+import {
   DEFAULT_TARGET_LANG,
   getTranslatorStatus,
+  GOOGLE_MODEL_KEY,
+  recordEngineFailure,
+  recordEngineSuccess,
   subscribeTranslatorStatus,
   tripBreaker,
   type TranslatePriority,
 } from '../translate/translator';
 import type { UnknownWord } from './annotate';
 
+export const GOOGLE_WORD_ONLY_SENTENCE_HASH = 'word-only';
+export const GOOGLE_GLOSS_MAX_PER_MINUTE = 30;
+const GOOGLE_GLOSS_INTERVAL_MS = 200;
+
 export interface GlossInput {
   surface: string;
   lemma: string;
   sentence: string;
+  wordStartInSentence?: number;
   signal?: AbortSignal;
 }
 
 export interface GlossRequestOptions {
+  provider?: TranslationProvider;
   targetLang?: string;
   model?: string;
   priority?: TranslatePriority;
   signal?: AbortSignal;
+}
+
+export interface GlossTestDeps {
+  getSetting?: <T>(key: string) => Promise<T | undefined>;
+  getCachedGloss?: (
+    key: [string, string, string, string],
+  ) => Promise<GlossRecord | undefined>;
+  saveGloss?: (record: GlossRecord) => Promise<void>;
+  retryDelayMs?: number;
+  googleIntervalMs?: number;
+  googleMaxPerMinute?: number;
+}
+
+let glossTestDeps: GlossTestDeps | null = null;
+
+/** 仅用于隔离行为测试注入模拟存储与限流参数 */
+export function setGlossTestDepsForTests(deps: GlossTestDeps | null): void {
+  glossTestDeps = deps;
+  googleGlossTimestamps.length = 0;
+  lastGoogleGlossAt = 0;
+}
+
+/**
+ * 输入侧专有名词判断：词在句中非句首且首字母大写。
+ */
+export function isMidSentenceProperNoun(
+  surface: string,
+  sentence: string,
+  wordStartInSentence?: number,
+): boolean {
+  if (!/^[A-Z]/.test(surface)) return false;
+  if (typeof wordStartInSentence !== 'number' || wordStartInSentence <= 0) return false;
+  const prefix = sentence.slice(0, wordStartInSentence).trim();
+  if (!prefix) return false;
+  // 若前缀仅包含开引号/左括号，则仍视为句首
+  if (/^["'“‘([]+$/.test(prefix)) return false;
+  return true;
 }
 
 export interface GlossResult {
@@ -297,6 +351,7 @@ interface Waiter {
 
 interface InflightEntry {
   dedupeKey: string;
+  provider: ActiveTranslationProvider;
   surface: string;
   lemma: string;
   sentence: string;
@@ -310,9 +365,12 @@ interface InflightEntry {
 
 const inflight = new Map<string, InflightEntry>();
 const pending: InflightEntry[] = [];
-const activeControllers = new Set<AbortController>();
+const activeControllers = new Map<AbortController, ActiveTranslationProvider>();
+const googleGlossTimestamps: number[] = [];
 
 let activeCount = 0;
+let activeGoogleCount = 0;
+let lastGoogleGlossAt = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let cancelEpoch = 0;
 
@@ -327,7 +385,10 @@ function isAbortError(err: unknown): boolean {
 }
 
 function isRetryableError(err: unknown): boolean {
-  return err instanceof DeepSeekHttpError && (err.status === 429 || err.status >= 500);
+  if (err instanceof DeepSeekHttpError || err instanceof FreeTranslateHttpError) {
+    return err.status === 429 || err.status >= 500;
+  }
+  return false;
 }
 
 function isFatalError(err: unknown): err is DeepSeekHttpError {
@@ -367,20 +428,20 @@ function rejectEntry(entry: InflightEntry, err: unknown): void {
   }
 }
 
-// 翻译引擎进入熔断时，同步清空释义队列并中止在途请求
-subscribeTranslatorStatus((status) => {
+// 按引擎隔离熔断：某引擎熔断时仅清空该引擎的释义队列与在途请求
+subscribeTranslatorStatus((status, provider) => {
   if (status.state !== 'blocked') return;
-  if (flushTimer !== null) {
-    clearTimeout(flushTimer);
-    flushTimer = null;
-  }
   const err = new Error(status.reason);
-  const queued = pending.splice(0, pending.length);
-  for (const entry of queued) {
-    rejectEntry(entry, err);
+  for (let i = pending.length - 1; i >= 0; i--) {
+    if (pending[i].provider === provider) {
+      const [removed] = pending.splice(i, 1);
+      rejectEntry(removed, err);
+    }
   }
-  for (const controller of activeControllers) {
-    controller.abort();
+  for (const [controller, ctrlProvider] of Array.from(activeControllers.entries())) {
+    if (ctrlProvider === provider) {
+      controller.abort();
+    }
   }
 });
 
@@ -429,7 +490,6 @@ function attachWaiter(
 }
 
 function scheduleDrain(): void {
-  if (getTranslatorStatus().state === 'blocked') return;
   if (pending.length >= MAX_BATCH_WORDS) {
     if (flushTimer !== null) {
       clearTimeout(flushTimer);
@@ -446,13 +506,26 @@ function scheduleDrain(): void {
   }
 }
 
+function canRunGlossEntry(item: InflightEntry): boolean {
+  if (getTranslatorStatus(item.provider).state === 'blocked') return false;
+  if (item.provider === 'google' && activeGoogleCount >= 1) return false;
+  return true;
+}
+
 function takeNextBatch(): InflightEntry[] {
   if (pending.length === 0) return [];
 
-  let firstIdx = pending.findIndex((item) => item.priority === 'high');
-  if (firstIdx === -1) firstIdx = 0;
+  let firstIdx = pending.findIndex((item) => item.priority === 'high' && canRunGlossEntry(item));
+  if (firstIdx === -1) {
+    firstIdx = pending.findIndex((item) => canRunGlossEntry(item));
+  }
+  if (firstIdx === -1) return [];
 
   const first = pending.splice(firstIdx, 1)[0];
+  if (first.provider === 'google') {
+    return [first];
+  }
+
   const batch: InflightEntry[] = [first];
   const uniqueSentences = new Set<string>([first.sentence]);
   // 字符预算按去重后的「句子列表 + 词列表」结构估算
@@ -462,7 +535,10 @@ function takeNextBatch(): InflightEntry[] {
   while (i < pending.length && batch.length < MAX_BATCH_WORDS) {
     const cand = pending[i];
     const samePriority = cand.priority === first.priority;
-    const sameConfig = cand.targetLang === first.targetLang && cand.model === first.model;
+    const sameConfig =
+      cand.provider === first.provider &&
+      cand.targetLang === first.targetLang &&
+      cand.model === first.model;
     const sentenceCost = uniqueSentences.has(cand.sentence) ? 0 : cand.sentence.length + 8;
     const wordCost = cand.surface.length + cand.lemma.length + 24;
 
@@ -480,18 +556,24 @@ function takeNextBatch(): InflightEntry[] {
 }
 
 function drain(): void {
-  if (getTranslatorStatus().state === 'blocked') return;
-
   while (activeCount < MAX_CONCURRENCY && pending.length > 0) {
     const batch = takeNextBatch();
     if (batch.length === 0) break;
 
+    const isGoogle = batch[0].provider === 'google';
     for (const entry of batch) {
       entry.state = 'running';
     }
     activeCount++;
-    void executeBatch(batch).finally(() => {
+    if (isGoogle) {
+      activeGoogleCount++;
+    }
+    const runner = isGoogle ? executeGoogleGlossEntry(batch[0]) : executeBatch(batch);
+    void runner.finally(() => {
       activeCount--;
+      if (isGoogle) {
+        activeGoogleCount--;
+      }
       drain();
     });
   }
@@ -527,10 +609,13 @@ async function callWithRetry<T>(fn: () => Promise<T>, signal: AbortSignal): Prom
       if (!isRetryableError(err) || attempt >= MAX_RETRIES) {
         throw err;
       }
-      const jitter = Math.floor(Math.random() * 300);
-      const delay = BASE_RETRY_DELAY_MS * 2 ** attempt + jitter;
+      const baseDelay = glossTestDeps?.retryDelayMs ?? BASE_RETRY_DELAY_MS;
+      const jitter = baseDelay > 0 ? Math.floor(Math.random() * Math.min(300, baseDelay)) : 0;
+      const delay = baseDelay * 2 ** attempt + jitter;
       attempt++;
-      await sleep(delay, signal);
+      if (delay > 0) {
+        await sleep(delay, signal);
+      }
     }
   }
 }
@@ -673,7 +758,91 @@ async function saveGlossCache(entry: InflightEntry, result: GlossResult): Promis
     skip: result.skip,
     createdAt: Date.now(),
   };
+  if (glossTestDeps?.saveGloss) {
+    await glossTestDeps.saveGloss(record);
+    return;
+  }
   await db.glosses.put(record);
+}
+
+function consumeGoogleGlossRateQuota(): boolean {
+  const now = Date.now();
+  const windowStart = now - 60_000;
+  while (googleGlossTimestamps.length > 0 && googleGlossTimestamps[0] < windowStart) {
+    googleGlossTimestamps.shift();
+  }
+  const limit = glossTestDeps?.googleMaxPerMinute ?? GOOGLE_GLOSS_MAX_PER_MINUTE;
+  if (googleGlossTimestamps.length >= limit) {
+    return false;
+  }
+  googleGlossTimestamps.push(now);
+  return true;
+}
+
+async function executeGoogleGlossEntry(entry: InflightEntry): Promise<void> {
+  const controller = new AbortController();
+  activeControllers.set(controller, 'google');
+
+  try {
+    if (entry.waiters.size === 0) {
+      entry.state = 'settled';
+      inflight.delete(entry.dedupeKey);
+      return;
+    }
+
+    const status = getTranslatorStatus('google');
+    if (status.state === 'blocked') {
+      rejectEntry(entry, new Error(status.reason));
+      return;
+    }
+
+    if (!consumeGoogleGlossRateQuota()) {
+      rejectEntry(entry, new Error('已达每分钟请求上限，稍后滚动时继续查询'));
+      return;
+    }
+
+    const intervalMs = glossTestDeps?.googleIntervalMs ?? GOOGLE_GLOSS_INTERVAL_MS;
+    const elapsed = Date.now() - lastGoogleGlossAt;
+    if (intervalMs > 0 && lastGoogleGlossAt > 0 && elapsed < intervalMs) {
+      await sleep(intervalMs - elapsed, controller.signal);
+    }
+
+    if (entry.waiters.size === 0) {
+      entry.state = 'settled';
+      inflight.delete(entry.dedupeKey);
+      return;
+    }
+
+    lastGoogleGlossAt = Date.now();
+    const res = await callWithRetry(
+      () => lookupGoogleWordGloss(entry.lemma, controller.signal),
+      controller.signal,
+    );
+
+    if (entry.waiters.size === 0) {
+      entry.state = 'settled';
+      inflight.delete(entry.dedupeKey);
+      return;
+    }
+
+    const gloss: GlossResult = {
+      lemma: entry.lemma,
+      pos: res.pos,
+      meaning: res.meaning,
+      skip: res.skip,
+    };
+    await saveGlossCache(entry, gloss);
+    recordEngineSuccess('google');
+    resolveEntry(entry, gloss);
+  } catch (err) {
+    recordEngineFailure(err, 'google');
+    rejectEntry(entry, err);
+  } finally {
+    if (entry.state !== 'settled') {
+      rejectEntry(entry, new Error('释义请求异常中止'));
+    }
+    activeControllers.delete(controller);
+  }
 }
 
 async function glossSingleEntry(
@@ -734,7 +903,7 @@ async function glossSingleEntry(
     resolveEntry(entry, result);
   } catch (err) {
     if (isFatalError(err)) {
-      tripBreaker(err.status, err.message);
+      tripBreaker(err.status, err.message, 'ai');
     }
     rejectEntry(entry, err);
   }
@@ -742,19 +911,20 @@ async function glossSingleEntry(
 
 async function executeBatch(batch: InflightEntry[]): Promise<void> {
   const controller = new AbortController();
-  activeControllers.add(controller);
+  activeControllers.set(controller, 'ai');
 
   try {
-    const status = getTranslatorStatus();
+    const status = getTranslatorStatus('ai');
     if (status.state === 'blocked') {
       const err = new Error(status.reason);
       for (const entry of batch) rejectEntry(entry, err);
       return;
     }
 
+    const readSetting = glossTestDeps?.getSetting ?? getSetting;
     const [savedKey, savedBaseUrl] = await Promise.all([
-      getSetting<string>(SETTING_DEEPSEEK_API_KEY),
-      getSetting<string>(SETTING_DEEPSEEK_BASE_URL),
+      readSetting<string>(SETTING_DEEPSEEK_API_KEY),
+      readSetting<string>(SETTING_DEEPSEEK_BASE_URL),
     ]);
 
     if (controller.signal.aborted) {
@@ -794,7 +964,7 @@ async function executeBatch(batch: InflightEntry[]): Promise<void> {
       );
     } catch (err) {
       if (isFatalError(err)) {
-        tripBreaker(err.status, err.message);
+        tripBreaker(err.status, err.message, 'ai');
       }
       for (const entry of batch) {
         rejectEntry(entry, err);
@@ -826,7 +996,18 @@ async function executeBatch(batch: InflightEntry[]): Promise<void> {
       }
       await glossSingleEntry(entry, apiKey, baseUrl, controller.signal);
     }
+  } catch (err) {
+    for (const entry of batch) {
+      if (entry.state !== 'settled') {
+        rejectEntry(entry, err);
+      }
+    }
   } finally {
+    for (const entry of batch) {
+      if (entry.state !== 'settled') {
+        rejectEntry(entry, new Error('释义请求异常中止'));
+      }
+    }
     activeControllers.delete(controller);
   }
 }
@@ -840,16 +1021,30 @@ function requestSingleGloss(
     return Promise.reject(createAbortError());
   }
 
-  const status = getTranslatorStatus();
+  const provider: ActiveTranslationProvider = options.provider === 'google' ? 'google' : 'ai';
+  const lemma = input.lemma.trim().toLowerCase();
+  const sentence = normalizeSentence(input.sentence);
+
+  // Google 模式输入侧专有名词判断：句中非句首且首字母大写直接视为无需注释（不发请求）
+  if (
+    provider === 'google' &&
+    isMidSentenceProperNoun(input.surface, input.sentence, input.wordStartInSentence)
+  ) {
+    return Promise.resolve({ lemma, pos: '', meaning: '', skip: true });
+  }
+
+  const status = getTranslatorStatus(provider);
   if (status.state === 'blocked') {
     return Promise.reject(new Error(status.reason));
   }
 
-  const lemma = input.lemma.trim().toLowerCase();
-  const sentence = normalizeSentence(input.sentence);
-  const sentenceHash = hashSentence(sentence);
+  const sentenceHash =
+    provider === 'google' ? GOOGLE_WORD_ONLY_SENTENCE_HASH : hashSentence(sentence);
   const targetLang = options.targetLang?.trim() || DEFAULT_TARGET_LANG;
-  const model = options.model?.trim() || DEFAULT_DEEPSEEK_MODEL;
+  const model =
+    provider === 'google'
+      ? GOOGLE_MODEL_KEY
+      : options.model?.trim() || DEFAULT_DEEPSEEK_MODEL;
   const priority: TranslatePriority = options.priority ?? 'low';
   const dedupeKey = makeDedupeKey(lemma, sentenceHash, model, targetLang);
 
@@ -867,6 +1062,7 @@ function requestSingleGloss(
 
   const entry: InflightEntry = {
     dedupeKey,
+    provider,
     surface: input.surface,
     lemma,
     sentence,
@@ -884,7 +1080,15 @@ function requestSingleGloss(
 
   void (async () => {
     try {
-      const cached = await db.glosses.get([lemma, sentenceHash, model, targetLang]);
+      const cacheKey: [string, string, string, string] = [
+        lemma,
+        sentenceHash,
+        model,
+        targetLang,
+      ];
+      const cached = glossTestDeps?.getCachedGloss
+        ? await glossTestDeps.getCachedGloss(cacheKey)
+        : await db.glosses.get(cacheKey);
       if (entry.state === 'settled' || myEpoch !== cancelEpoch) return;
 
       if (cached) {
@@ -903,7 +1107,7 @@ function requestSingleGloss(
         return;
       }
 
-      const latestStatus = getTranslatorStatus();
+      const latestStatus = getTranslatorStatus(provider);
       if (latestStatus.state === 'blocked') {
         rejectEntry(entry, new Error(latestStatus.reason));
         return;
@@ -921,14 +1125,16 @@ function requestSingleGloss(
 }
 
 /**
- * 批量请求生词语境释义，返回与输入 words 顺序一一对应的结果数组。
- * 多次并发调用会在约 30ms 窗口内自动合并成批；同 (lemma, sentenceHash, model, targetLang) 去重。
+ * 批量请求生词释义，返回与输入 words 顺序一一对应的结果数组。
+ * - AI 引擎：约 30ms 窗口内自动合并成批，按 (lemma, sentenceHash, model, targetLang) 缓存与去重；
+ * - Google 引擎：按词查询（sentenceHash 固定为 'word-only'、model 为 'google-free'），并发 1 + 200ms 间隔 + 每分钟限额；
+ * - 未选择引擎（'none'）：不发任何请求，直接返回空数组。
  */
 export function requestGlosses(
   words: GlossInput[],
   options: GlossRequestOptions = {},
 ): Promise<GlossResult[]> {
-  if (words.length === 0) return Promise.resolve([]);
+  if (options.provider === 'none' || words.length === 0) return Promise.resolve([]);
   return Promise.all(words.map((w) => requestSingleGloss(w, options)));
 }
 
@@ -952,7 +1158,7 @@ export function cancelAllGlosses(): void {
     }
   }
 
-  for (const controller of activeControllers) {
+  for (const controller of activeControllers.keys()) {
     controller.abort();
   }
   activeControllers.clear();

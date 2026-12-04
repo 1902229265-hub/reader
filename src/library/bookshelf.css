@@ -7,6 +7,19 @@
   color: var(--bs-text);
   font-family: var(--bs-sans);
   padding-bottom: calc(56px + env(safe-area-inset-bottom));
+
+  /* 书架自绘下拉配色（自动跟随白天 / 夜间 light-dark 变量） */
+  --dd-bg: var(--bs-card);
+  --dd-fg: var(--bs-text);
+  --dd-border: var(--bs-border);
+  --dd-trigger-bg: var(--bs-card);
+  --dd-trigger-border: var(--bs-border);
+  --dd-trigger-hover-bg: var(--bs-subtle);
+  --dd-hover: var(--bs-subtle);
+  --dd-accent: var(--bs-accent);
+  --dd-selected-bg: color-mix(in srgb, var(--bs-accent) 13%, transparent);
+  --dd-selected-fg: var(--bs-accent);
+  --dd-shadow: var(--bs-shadow-menu);
 }
 
 .bookshelf-page button,
@@ -450,15 +463,26 @@
   gap: 8px;
 }
 
-.bs-sort-select {
-  height: 40px;
+.bs-sort-dropdown {
+  flex: none;
+  min-width: 112px;
+}
+
+.bs-sort-dropdown .reader-dropdown-trigger {
+  height: 42px;
   padding: 0 12px;
-  border: 1px solid var(--bs-border);
   border-radius: 8px;
-  background: var(--bs-card);
-  color: var(--bs-text);
   font-size: 14px;
-  cursor: pointer;
+  font-weight: 500;
+}
+
+.bs-sort-dropdown-menu {
+  font-family: var(--bs-sans);
+  font-size: 14px;
+}
+
+.bs-sort-dropdown-menu .reader-dropdown-option {
+  padding: 8px 10px;
 }
 
 .bs-view-toggle {

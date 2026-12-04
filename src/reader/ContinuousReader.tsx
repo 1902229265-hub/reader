@@ -13,7 +13,10 @@ import type { CSSProperties, MouseEvent as ReactMouseEvent } from 'react';
 import { db, getSetting } from '../core/db';
 import { getChapter } from '../core/library';
 import type { Book, Chapter, Paragraph } from '../core/types';
-import { SETTING_DEEPSEEK_API_KEY } from '../translate/deepseek';
+import {
+  SETTING_DEEPSEEK_API_KEY,
+  SETTING_DEEPSEEK_BASE_URL,
+} from '../translate/deepseek';
 import {
   getTranslatorStatus,
   shouldSkipTranslation,
@@ -35,10 +38,12 @@ import {
   abortParagraphAnnotation,
   cancelActiveAnnotations,
   clearAnnotationsForOtherConfigs,
+  getActiveAnnotationEngineKey,
   getParagraphAnnotatedWord,
   refreshMountedAnnotations,
   requestParagraphAnnotation,
   resetAnnotationSession,
+  setActiveAnnotationProvider,
   subscribeAnnotationsInvalidated,
   useParagraphAnnotation,
 } from '../vocab/useAnnotation';
@@ -56,7 +61,7 @@ import './reader.css';
 
 interface Props {
   book: Book;
-  onClose: () => void;
+  onClose: () => boolean | void;
 }
 
 interface ReaderTranslationContextValue {
@@ -66,6 +71,7 @@ interface ReaderTranslationContextValue {
     paragraph: Paragraph,
   ) => void;
   restoreAnchor: () => void;
+  annotationEngineKey: string;
 }
 
 const ReaderTranslationContext = createContext<ReaderTranslationContextValue | null>(null);
@@ -99,7 +105,12 @@ const ParagraphView = memo(function ParagraphView({
   const vocabLevel = useReaderSettings((s) => s.vocabLevel);
   const vocabFreqThreshold = useReaderSettings((s) => s.vocabFreqThreshold);
   const trans = useParagraphTranslation(paragraph.hash);
-  const ann = useParagraphAnnotation(paragraph.hash, vocabLevel, vocabFreqThreshold);
+  const ann = useParagraphAnnotation(
+    paragraph.hash,
+    vocabLevel,
+    vocabFreqThreshold,
+    ctx?.annotationEngineKey,
+  );
 
   const elRef = useRef<HTMLDivElement | null>(null);
   const mountedRef = useRef(false);
@@ -230,12 +241,20 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const chaptersRef = useRef<Chapter[]>([]); // 与 state 同步的副本，供异步回调读取最新值
   const [ready, setReady] = useState(false); // 初始位置恢复完成后才允许自动加载/保存进度
   const [panel, setPanel] = useState<'none' | 'settings' | 'toc'>('none');
+  const [providerToastOpen, setProviderToastOpen] = useState(false);
   const [barHidden, setBarHidden] = useState(false);
   const isWordCardOpen = useWordCardOpen();
   const [hasApiKey, setHasApiKey] = useState<boolean | null>(null);
-  const [translatorStatus, setTranslatorStatus] = useState<TranslatorStatus>(() =>
-    getTranslatorStatus(),
+  const [hasBaseUrl, setHasBaseUrl] = useState<boolean | null>(null);
+  const [googleStatus, setGoogleStatus] = useState<TranslatorStatus>(() =>
+    getTranslatorStatus('google'),
   );
+  const [aiStatus, setAiStatus] = useState<TranslatorStatus>(() =>
+    getTranslatorStatus('ai'),
+  );
+
+  const promptShownInSessionRef = useRef(false);
+  const closingRef = useRef(false);
 
   const genRef = useRef(0); // 每次「重新打开」自增，丢弃过期的异步结果
   const loadingRef = useRef(false);
@@ -292,19 +311,33 @@ export default function ContinuousReader({ book, onClose }: Props) {
 
   /* ---------- 监听翻译引擎状态与 API Key ---------- */
   const checkApiKey = useCallback(async () => {
-    const key = await getSetting<string>(SETTING_DEEPSEEK_API_KEY);
+    const [key, baseUrl] = await Promise.all([
+      getSetting<string>(SETTING_DEEPSEEK_API_KEY),
+      getSetting<string>(SETTING_DEEPSEEK_BASE_URL),
+    ]);
     setHasApiKey(typeof key === 'string' && key.trim().length > 0);
+    setHasBaseUrl(typeof baseUrl === 'string' && baseUrl.trim().length > 0);
   }, []);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
-      const key = await getSetting<string>(SETTING_DEEPSEEK_API_KEY);
+      const [key, baseUrl] = await Promise.all([
+        getSetting<string>(SETTING_DEEPSEEK_API_KEY),
+        getSetting<string>(SETTING_DEEPSEEK_BASE_URL),
+      ]);
       if (!cancelled) {
         setHasApiKey(typeof key === 'string' && key.trim().length > 0);
+        setHasBaseUrl(typeof baseUrl === 'string' && baseUrl.trim().length > 0);
       }
     })();
-    const unsubscribe = subscribeTranslatorStatus(setTranslatorStatus);
+    const unsubscribe = subscribeTranslatorStatus((status, provider) => {
+      if (provider === 'google') {
+        setGoogleStatus(status);
+      } else {
+        setAiStatus(status);
+      }
+    });
     return () => {
       cancelled = true;
       unsubscribe();
@@ -491,9 +524,16 @@ export default function ContinuousReader({ book, onClose }: Props) {
     [],
   );
 
-  const providerResolved = settings.provider !== undefined || hasApiKey !== null;
-  const effectiveProvider = resolveTranslationProvider(settings.provider, hasApiKey === true);
+  const providerResolved =
+    settings.provider !== undefined || (hasApiKey !== null && hasBaseUrl !== null);
+  const effectiveProvider = resolveTranslationProvider({
+    provider: settings.provider,
+    hasApiKey: hasApiKey === true,
+    hasBaseUrl: hasBaseUrl === true,
+    hasModel: Boolean(settings.model?.trim()),
+  });
   const effectiveModel = resolveAiModel(settings.model);
+  const annotationEngineKey = getActiveAnnotationEngineKey(effectiveProvider);
   const [configVersion, setConfigVersion] = useState(0);
 
   useEffect(() => {
@@ -503,18 +543,60 @@ export default function ContinuousReader({ book, onClose }: Props) {
       const allParas = chaptersRef.current.flatMap((ch) => ch.paragraphs);
       void hydrateChapterTranslations(allParas);
     }
-  }, [providerResolved, effectiveProvider, effectiveModel]);
+    const annChanged = setActiveAnnotationProvider(effectiveProvider);
+    if (annChanged) {
+      captureAnchor();
+      clearAnnotationsForOtherConfigs(
+        settings.vocabLevel,
+        settings.vocabFreqThreshold,
+        annotationEngineKey,
+      );
+    }
+  }, [
+    providerResolved,
+    effectiveProvider,
+    effectiveModel,
+    annotationEngineKey,
+    captureAnchor,
+    settings.vocabLevel,
+    settings.vocabFreqThreshold,
+  ]);
+
+  // 未选择引擎时，切到双语/仅译文或开启生词注释均触发 4 秒底部轻量提示（每次打开阅读器共用同一最多一次标记）
+  useEffect(() => {
+    if (!providerResolved) return;
+    if (effectiveProvider !== 'none') return;
+    if (settings.translationMode === 'off' && !settings.annotateEnabled) return;
+    if (promptShownInSessionRef.current) return;
+    promptShownInSessionRef.current = true;
+    const showTimer = window.setTimeout(() => {
+      setProviderToastOpen(true);
+    }, 0);
+    const hideTimer = window.setTimeout(() => {
+      setProviderToastOpen(false);
+    }, 4000);
+    return () => {
+      window.clearTimeout(showTimer);
+      window.clearTimeout(hideTimer);
+    };
+  }, [providerResolved, effectiveProvider, settings.translationMode, settings.annotateEnabled]);
+
+  const activeTranslationStatus =
+    effectiveProvider === 'google' ? googleStatus : aiStatus;
 
   const canTranslate =
     settings.translationMode !== 'off' &&
     providerResolved &&
+    effectiveProvider !== 'none' &&
     (effectiveProvider !== 'ai' || hasApiKey === true) &&
-    translatorStatus.state === 'ok';
+    activeTranslationStatus.state === 'ok';
   const canAnnotate =
     settings.annotateEnabled &&
     settings.translationMode !== 'translation' &&
-    hasApiKey === true &&
-    translatorStatus.state === 'ok';
+    providerResolved &&
+    effectiveProvider !== 'none' &&
+    (effectiveProvider !== 'ai' || hasApiKey === true) &&
+    activeTranslationStatus.state === 'ok';
 
   useEffect(() => {
     if (settings.translationMode === 'off') {
@@ -529,8 +611,12 @@ export default function ContinuousReader({ book, onClose }: Props) {
   }, [settings.annotateEnabled, settings.translationMode]);
 
   useEffect(() => {
-    clearAnnotationsForOtherConfigs(settings.vocabLevel, settings.vocabFreqThreshold);
-  }, [settings.vocabLevel, settings.vocabFreqThreshold]);
+    clearAnnotationsForOtherConfigs(
+      settings.vocabLevel,
+      settings.vocabFreqThreshold,
+      annotationEngineKey,
+    );
+  }, [settings.vocabLevel, settings.vocabFreqThreshold, annotationEngineKey]);
 
   useEffect(() => {
     if (!ready || (!canTranslate && !canAnnotate)) return;
@@ -587,7 +673,8 @@ export default function ContinuousReader({ book, onClose }: Props) {
             if (canTranslate) {
               requestParagraphTranslation(p, 'low');
             }
-            if (canAnnotate) {
+            // Google 生词释义不做视口外预取，仅对视口内停留段落发起请求以控制请求量
+            if (canAnnotate && effectiveProvider !== 'google') {
               requestParagraphAnnotation(p, 'low', vocabLevel, vocabFreqThreshold);
             }
           } else {
@@ -662,12 +749,12 @@ export default function ContinuousReader({ book, onClose }: Props) {
   }, [total]);
 
   /* ---------- 阅读进度与滚动锚点记录 ---------- */
-  const saveProgress = useCallback(() => {
+  const saveProgress = useCallback(async () => {
     const c = scrollRef.current;
     if (!c) return;
     const pos = findCurrentParagraph(c);
     if (!pos) return;
-    void db.progress.put({
+    await db.progress.put({
       bookId: book.id,
       chapterIndex: pos.chapterIndex,
       paragraphIndex: pos.paragraphIndex,
@@ -709,9 +796,21 @@ export default function ContinuousReader({ book, onClose }: Props) {
     }
   }, [ready, chapters, updateProgressBar]);
 
-  const handleClose = () => {
-    if (ready) saveProgress();
-    onClose();
+  const handleClose = async () => {
+    if (closingRef.current) return;
+    closingRef.current = true;
+    window.clearTimeout(saveTimerRef.current);
+    if (ready) {
+      try {
+        await saveProgress();
+      } catch {
+        // 保存失败不阻塞返回书架
+      }
+    }
+    const accepted = onClose();
+    if (accepted === false) {
+      closingRef.current = false;
+    }
   };
 
   const cycleTranslationMode = () => {
@@ -749,8 +848,8 @@ export default function ContinuousReader({ book, onClose }: Props) {
   };
 
   const translationContextValue = useMemo<ReaderTranslationContextValue>(
-    () => ({ registerParagraph, restoreAnchor }),
-    [registerParagraph, restoreAnchor],
+    () => ({ registerParagraph, restoreAnchor, annotationEngineKey }),
+    [registerParagraph, restoreAnchor, annotationEngineKey],
   );
 
   /* ---------- 样式变量 ---------- */
@@ -769,13 +868,20 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const atEnd = !!lastLoaded && lastLoaded.index === total - 1;
 
   const needsAiKey =
-    (settings.translationMode !== 'off' && providerResolved && effectiveProvider === 'ai') ||
-    settings.annotateEnabled;
+    providerResolved &&
+    effectiveProvider === 'ai' &&
+    (settings.translationMode !== 'off' || settings.annotateEnabled);
   const showNoKeyBanner = needsAiKey && hasApiKey === false;
-  const showBlockedBanner =
+  const showGoogleBlockedBanner =
     (settings.translationMode !== 'off' || settings.annotateEnabled) &&
+    providerResolved &&
+    effectiveProvider === 'google' &&
+    googleStatus.state === 'blocked';
+  const showAiBlockedBanner =
     !showNoKeyBanner &&
-    translatorStatus.state === 'blocked';
+    !showGoogleBlockedBanner &&
+    needsAiKey &&
+    aiStatus.state === 'blocked';
   const effectiveBarHidden = barHidden && panel === 'none' && !isWordCardOpen;
 
   const onRootMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
@@ -792,7 +898,7 @@ export default function ContinuousReader({ book, onClose }: Props) {
         </div>
 
         <header className={`reader-bar${effectiveBarHidden ? ' hidden' : ''}`}>
-          <button type="button" onClick={handleClose}>
+          <button type="button" onClick={() => void handleClose()}>
             ← 书架
           </button>
           <div className="title">{book.title}</div>
@@ -819,17 +925,19 @@ export default function ContinuousReader({ book, onClose }: Props) {
           </button>
         </header>
 
-        {(showNoKeyBanner || showBlockedBanner) && (
+        {(showNoKeyBanner || showGoogleBlockedBanner || showAiBlockedBanner) && (
           <div className={`translate-banner${effectiveBarHidden ? ' bar-hidden' : ''}`}>
             <span className="translate-banner-text">
-              {showNoKeyBanner
-                ? '尚未填写 DeepSeek API Key，请先配置后再开启翻译。'
-                : `翻译已暂停：请检查 API Key 或余额（${
-                    translatorStatus.state === 'blocked' ? translatorStatus.reason : ''
-                  }）`}
+              {showGoogleBlockedBanner
+                ? '当前翻译服务不可用'
+                : showNoKeyBanner
+                  ? '尚未填写 API Key，请先配置后再开启 AI 翻译或生词注释。'
+                  : `AI 翻译已暂停：请检查 API Key 或余额（${
+                      aiStatus.state === 'blocked' ? aiStatus.reason : ''
+                    }）`}
             </span>
             <button type="button" onClick={() => setPanel('settings')}>
-              去设置
+              {showGoogleBlockedBanner ? '切换翻译服务' : '去设置'}
             </button>
           </div>
         )}
@@ -883,6 +991,21 @@ export default function ContinuousReader({ book, onClose }: Props) {
                 {c.title}
               </button>
             ))}
+          </div>
+        )}
+        {providerToastOpen && (
+          <div className="reader-toast" role="status" aria-live="polite">
+            <span>请先在设置里选择翻译服务</span>
+            <button
+              type="button"
+              className="reader-toast-link"
+              onClick={() => {
+                setProviderToastOpen(false);
+                setPanel('settings');
+              }}
+            >
+              去设置
+            </button>
           </div>
         )}
         <WordCard bookId={book.id} />

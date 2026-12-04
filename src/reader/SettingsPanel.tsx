@@ -18,6 +18,7 @@ import {
   type AiConfigSnapshot,
   type AiDraftState,
 } from './aiConfigDraft';
+import Dropdown, { type DropdownOption } from './Dropdown';
 import {
   resolveAiModel,
   resolveTranslationProvider,
@@ -25,18 +26,18 @@ import {
   useReaderSettings,
 } from './useReaderSettings';
 import type {
+  ActiveTranslationProvider,
   FontKey,
   ThemeKey,
   TranslationMode,
-  TranslationProvider,
   VocabLevel,
 } from './useReaderSettings';
 
-const FONT_LABELS: Record<FontKey, string> = {
-  serif: '衬线',
-  sans: '无衬线',
-  system: '系统默认',
-};
+const FONT_OPTIONS: ReadonlyArray<DropdownOption<FontKey>> = [
+  { key: 'serif', label: '衬线' },
+  { key: 'sans', label: '无衬线' },
+  { key: 'system', label: '系统默认' },
+];
 
 const TRANSLATION_MODES: Array<{ key: TranslationMode; label: string }> = [
   { key: 'off', label: '仅原文' },
@@ -44,9 +45,9 @@ const TRANSLATION_MODES: Array<{ key: TranslationMode; label: string }> = [
   { key: 'translation', label: '仅译文' },
 ];
 
-const TRANSLATION_PROVIDERS: Array<{ key: TranslationProvider; label: string }> = [
-  { key: 'google', label: '谷歌翻译（免费）' },
-  { key: 'ai', label: '自定义 AI（需 API Key）' },
+const ENGINE_OPTIONS: Array<{ key: ActiveTranslationProvider; label: string }> = [
+  { key: 'google', label: 'Google 翻译' },
+  { key: 'ai', label: '自定义 AI' },
 ];
 
 type AiPresetKey = 'zhipu' | 'siliconflow' | 'deepseek';
@@ -57,33 +58,22 @@ interface AiPreset {
   baseUrl: string;
   model: string;
   portalUrl: string;
-  steps: [string, string, string];
 }
 
 const AI_PRESETS: AiPreset[] = [
   {
     key: 'zhipu',
-    label: '智谱免费',
+    label: '智谱',
     baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
     model: 'glm-4-flash-250414',
     portalUrl: 'https://open.bigmodel.cn/usercenter/apikeys',
-    steps: [
-      '浏览器打开下方密钥页并按平台当前提示完成登录或认证',
-      '新建并复制 API Key',
-      '粘贴回上方 API Key 输入框，先点击「测试连接」验证，确认后点击「保存并应用」',
-    ],
   },
   {
     key: 'siliconflow',
-    label: '硅基流动免费',
+    label: '硅基流动',
     baseUrl: 'https://api.siliconflow.cn/v1',
     model: 'Qwen/Qwen3-8B',
     portalUrl: 'https://cloud.siliconflow.cn',
-    steps: [
-      '浏览器打开下方网址并按平台当前提示完成登录或认证',
-      '在左侧「API 密钥」中新建并复制密钥',
-      '粘贴回上方 API Key 输入框，先点击「测试连接」验证，确认后点击「保存并应用」',
-    ],
   },
   {
     key: 'deepseek',
@@ -91,23 +81,18 @@ const AI_PRESETS: AiPreset[] = [
     baseUrl: DEFAULT_DEEPSEEK_BASE_URL,
     model: DEFAULT_DEEPSEEK_MODEL,
     portalUrl: 'https://platform.deepseek.com',
-    steps: [
-      '浏览器打开下方网址并登录 DeepSeek 开放平台',
-      '在左侧「API keys」中创建并复制密钥',
-      '粘贴回上方 API Key 输入框，先点击「测试连接」验证，确认后点击「保存并应用」',
-    ],
   },
 ];
 
-const VOCAB_LEVEL_LABELS: Record<VocabLevel, string> = {
-  zk: '初中',
-  gk: '高中',
-  cet4: '四级',
-  cet6: '六级',
-  ky: '考研',
-  ielts_toefl: '雅思 / 托福',
-  custom: '自定义词频阈值',
-};
+const VOCAB_LEVEL_OPTIONS: ReadonlyArray<DropdownOption<VocabLevel>> = [
+  { key: 'zk', label: '初中' },
+  { key: 'gk', label: '高中' },
+  { key: 'cet4', label: '四级' },
+  { key: 'cet6', label: '六级' },
+  { key: 'ky', label: '考研' },
+  { key: 'ielts_toefl', label: '雅思 / 托福' },
+  { key: 'custom', label: '自定义词频' },
+];
 
 function detectPreset(baseUrl: string, model: string): AiPresetKey {
   const b = baseUrl.trim().toLowerCase();
@@ -151,7 +136,10 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
   const s = useReaderSettings();
 
   const initialSnapshot: AiConfigSnapshot = {
-    provider: resolveTranslationProvider(s.provider, false),
+    provider: resolveTranslationProvider({
+      provider: s.provider,
+      hasModel: Boolean(s.model?.trim()),
+    }),
     apiKey: '',
     baseUrl: '',
     model: s.model ?? '',
@@ -182,15 +170,18 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
       if (cancelled) return;
       const keyStr = typeof savedKey === 'string' ? savedKey : '';
       const baseStr = typeof savedBaseUrl === 'string' ? savedBaseUrl : '';
-      const resolvedProvider = resolveTranslationProvider(
-        useReaderSettings.getState().provider,
-        keyStr.trim().length > 0,
-      );
+      const curState = useReaderSettings.getState();
+      const resolvedProvider = resolveTranslationProvider({
+        provider: curState.provider,
+        hasApiKey: keyStr.trim().length > 0,
+        hasBaseUrl: baseStr.trim().length > 0,
+        hasModel: Boolean(curState.model?.trim()),
+      });
       const snap: AiConfigSnapshot = {
         provider: resolvedProvider,
         apiKey: keyStr,
         baseUrl: baseStr,
-        model: useReaderSettings.getState().model ?? '',
+        model: curState.model ?? '',
       };
       setSavedSnapshot(snap);
       setDraft(createInitialDraft(snap));
@@ -224,6 +215,14 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
     });
   }
 
+  function handleEngineToggle(target: ActiveTranslationProvider) {
+    const next = draft.provider === target ? 'none' : target;
+    if (next === 'google' || next === 'ai') {
+      resetTranslator(next, { cooldownMs: 2000 });
+    }
+    patchDraft({ provider: next });
+  }
+
   function applyPreset(preset: AiPreset) {
     patchDraft({
       provider: 'ai',
@@ -255,7 +254,6 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
   async function onTestConnection() {
     if (testing || saving) return;
 
-    // 仅使用当前草稿参数发起短测试：不保存配置、不解除熔断、不触发正文翻译
     const testEpoch = draftEpochRef.current;
     const trimmedKey = draft.apiKey.trim();
     const trimmedBaseUrl = draft.baseUrl.trim();
@@ -346,11 +344,13 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
           s.update({ provider, model });
         },
         publishAndResume: () => {
-          resetTranslator();
+          if (nextSnapshot.provider !== 'none') {
+            resetTranslator(nextSnapshot.provider);
+          }
           onApiConfigSaved?.();
         },
         keepPausedOnRollbackFailure: (reason) => {
-          tripBreaker(0, reason);
+          tripBreaker(0, reason, 'ai');
         },
       });
 
@@ -361,7 +361,7 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
           draftEpoch: prev.draftEpoch,
           keyClearedByOriginSwitch: false,
         }));
-        setSaveStatus({ ok: true, message: '配置已保存并生效' });
+        setSaveStatus({ ok: true, message: '已保存并应用' });
       } else {
         setSaveStatus({
           ok: false,
@@ -375,6 +375,7 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
 
   const activePresetKey = detectPreset(draft.baseUrl, draft.model);
   const activePreset = AI_PRESETS.find((p) => p.key === activePresetKey) ?? AI_PRESETS[0];
+  const isWebEnv = typeof window !== 'undefined' && !('__TAURI_INTERNALS__' in window);
 
   const isDirty =
     configLoaded &&
@@ -405,14 +406,14 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
         </div>
 
         <div className="row">
-          <label>字体</label>
-          <select value={s.font} onChange={(e) => s.update({ font: e.target.value as FontKey })}>
-            {(Object.keys(FONT_LABELS) as FontKey[]).map((k) => (
-              <option key={k} value={k}>
-                {FONT_LABELS[k]}
-              </option>
-            ))}
-          </select>
+          <label htmlFor="reader-font-select">字体</label>
+          <Dropdown
+            id="reader-font-select"
+            value={s.font}
+            options={FONT_OPTIONS}
+            ariaLabel="字体"
+            onChange={(v) => s.update({ font: v })}
+          />
         </div>
 
         <RangeRow label="字号" value={s.fontSize} min={14} max={32} step={1} onChange={(v) => s.update({ fontSize: v })} />
@@ -424,23 +425,27 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
           <div className="settings-section-title">翻译</div>
 
           <div className="row">
-            <label className="wide" htmlFor="translation-provider-select">
-              翻译引擎
-            </label>
-            <select
-              id="translation-provider-select"
-              value={draft.provider}
-              onChange={(e) =>
-                patchDraft({ provider: e.target.value as TranslationProvider })
-              }
-            >
-              {TRANSLATION_PROVIDERS.map((p) => (
-                <option key={p.key} value={p.key}>
-                  {p.label}
-                </option>
+            <label className="wide">翻译引擎</label>
+            <div className="mode-group">
+              {ENGINE_OPTIONS.map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  className={`mode-btn${draft.provider === opt.key ? ' active' : ''}`}
+                  aria-pressed={draft.provider === opt.key}
+                  onClick={() => handleEngineToggle(opt.key)}
+                >
+                  {opt.label}
+                </button>
               ))}
-            </select>
+            </div>
           </div>
+
+          {draft.provider === 'google' && (
+            <p className="ai-action-note">
+              非官方接口，原文会发送到 Google，可能随时失效
+            </p>
+          )}
 
           <div className="row">
             <label className="wide">显示模式</label>
@@ -473,10 +478,14 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
                 ))}
               </div>
 
+              {isWebEnv && activePresetKey === 'zhipu' && (
+                <p className="ai-action-note">仅桌面版可用</p>
+              )}
+
               {draft.keyClearedByOriginSwitch && (
-                <div className="ai-origin-warn">
-                  已切换至新服务商，为防止旧密钥泄露已清空草稿中的 API Key，请填入新服务商密钥后点击「保存并应用」。
-                </div>
+                <p className="ai-action-note">
+                  已切换服务商，请重新填写 API Key 并保存
+                </p>
               )}
 
               <div className="row">
@@ -495,27 +504,17 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
               </div>
 
               <details className="ai-guide-details">
-                <summary>如何获取 API Key？</summary>
-                <ol className="ai-guide-steps">
-                  <li>
-                    <span>{activePreset.steps[0]}：</span>
-                    <span className="ai-guide-url-row">
-                      <code className="ai-guide-url">{activePreset.portalUrl}</code>
-                      <button
-                        type="button"
-                        className="copy-url-btn"
-                        onClick={() => void copyUrl(activePreset.portalUrl)}
-                      >
-                        复制网址
-                      </button>
-                    </span>
-                  </li>
-                  <li>{activePreset.steps[1]}</li>
-                  <li>{activePreset.steps[2]}</li>
-                </ol>
-                <p className="ai-action-note" style={{ marginTop: 8 }}>
-                  注：注册、手机号验证及实名认证要求以平台当前提示为准；免费额度、模型价格与并发限制以官方规则为准。
-                </p>
+                <summary>获取 API Key</summary>
+                <div className="ai-guide-url-row" style={{ marginTop: 6 }}>
+                  <code className="ai-guide-url">{activePreset.portalUrl}</code>
+                  <button
+                    type="button"
+                    className="copy-url-btn"
+                    onClick={() => void copyUrl(activePreset.portalUrl)}
+                  >
+                    复制网址
+                  </button>
+                </div>
               </details>
 
               <div className="row">
@@ -535,7 +534,7 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
 
               <div className="row">
                 <label className="wide" htmlFor="ai-model-input">
-                  模型名称
+                  模型
                 </label>
                 <input
                   id="ai-model-input"
@@ -564,18 +563,12 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
             <button
               type="button"
               className="save-apply-btn"
-              disabled={saving || !configLoaded || (!isDirty && draft.provider === savedSnapshot.provider)}
+              disabled={saving || !configLoaded || !isDirty}
               onClick={() => void onSaveAndApply()}
             >
               {saving ? '保存中…' : '保存并应用'}
             </button>
           </div>
-
-          {draft.provider === 'ai' && (
-            <p className="ai-action-note">
-              「测试连接」会向当前填写的服务发送一次短请求，不会保存配置或触发正文翻译。
-            </p>
-          )}
 
           {testResult && (
             <div className={`test-status ${testResult.ok ? 'ok' : 'err'}`}>
@@ -617,17 +610,13 @@ export default function SettingsPanel({ onApiConfigSaved }: SettingsPanelProps) 
             <label className="wide" htmlFor="vocab-level-select">
               英语水平
             </label>
-            <select
+            <Dropdown
               id="vocab-level-select"
               value={s.vocabLevel}
-              onChange={(e) => s.update({ vocabLevel: e.target.value as VocabLevel })}
-            >
-              {(Object.keys(VOCAB_LEVEL_LABELS) as VocabLevel[]).map((k) => (
-                <option key={k} value={k}>
-                  {VOCAB_LEVEL_LABELS[k]}
-                </option>
-              ))}
-            </select>
+              options={VOCAB_LEVEL_OPTIONS}
+              ariaLabel="英语水平"
+              onChange={(v) => s.update({ vocabLevel: v })}
+            />
           </div>
 
           {s.vocabLevel === 'custom' && (
