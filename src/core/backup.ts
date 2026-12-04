@@ -391,6 +391,9 @@ function validateReaderSettings(raw: unknown): BackupReaderSettings | null {
   if (typeof theme === 'string' && VALID_THEMES.has(theme)) {
     out.theme = theme as ThemeKey;
     hasAny = true;
+  } else if (theme === 'system') {
+    out.theme = 'white';
+    hasAny = true;
   }
 
   const translationMode = safeGet(raw, 'translationMode');

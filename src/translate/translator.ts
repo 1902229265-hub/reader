@@ -1,5 +1,6 @@
 import { db, getSetting } from '../core/db';
 import type { Paragraph } from '../core/types';
+import type { TranslationProvider } from '../reader/useReaderSettings';
 import {
   chatCompletion,
   DeepSeekHttpError,
@@ -7,16 +8,30 @@ import {
   SETTING_DEEPSEEK_API_KEY,
   SETTING_DEEPSEEK_BASE_URL,
 } from './deepseek';
+import {
+  FreeTranslateHttpError,
+  translateWithGoogle,
+} from './freeProviders';
 
 export const DEFAULT_TARGET_LANG = '简体中文';
+export const GOOGLE_MODEL_KEY = 'google-free';
 
 export type TranslatePriority = 'high' | 'low';
 
 export interface TranslateOptions {
+  provider?: TranslationProvider;
   targetLang?: string;
   model?: string;
   priority?: TranslatePriority;
   signal?: AbortSignal;
+}
+
+export function getModelForProvider(
+  provider: TranslationProvider,
+  customModel?: string,
+): string {
+  if (provider === 'google') return GOOGLE_MODEL_KEY;
+  return customModel?.trim() || DEFAULT_DEEPSEEK_MODEL;
 }
 
 export type TranslatorStatus =
@@ -26,11 +41,48 @@ export type TranslatorStatus =
 export type TranslatorStatusListener = (status: TranslatorStatus) => void;
 
 const MAX_CONCURRENCY = 2;
+const MAX_FREE_CONCURRENCY = 1;
+const FREE_REQUEST_INTERVAL_MS = 200;
 const MAX_BATCH_SIZE = 8;
 const MAX_BATCH_CHARS = 1500;
 const FLUSH_DELAY_MS = 30;
 const MAX_RETRIES = 3;
 const BASE_RETRY_DELAY_MS = 1000;
+const MAX_CONSECUTIVE_FAILURES = 3;
+
+export interface TranslatorTestDeps {
+  getSetting?: <T>(key: string) => Promise<T | undefined>;
+  getCachedTranslation?: (
+    hash: string,
+    targetLang: string,
+    model: string,
+  ) => Promise<string | undefined>;
+  getCachedTranslations?: (
+    hashes: string[],
+    targetLang: string,
+    model: string,
+  ) => Promise<Map<string, string>>;
+  saveTranslation?: (
+    paragraphHash: string,
+    targetLang: string,
+    model: string,
+    text: string,
+  ) => Promise<void>;
+  retryDelayMs?: number;
+}
+
+let testDeps: TranslatorTestDeps | null = null;
+
+/** 仅用于隔离行为测试注入模拟存储与重试延迟 */
+export function setTranslatorDepsForTests(deps: TranslatorTestDeps | null): void {
+  testDeps = deps;
+}
+
+function isFreePresetAi(model: string, baseUrl?: string): boolean {
+  if (model.toLowerCase().includes('flash')) return true;
+  const lower = (baseUrl ?? '').toLowerCase();
+  return lower.includes('open.bigmodel.cn') || lower.includes('api.siliconflow.cn');
+}
 
 interface Waiter {
   resolve: (text: string) => void;
@@ -41,6 +93,7 @@ interface Waiter {
 interface InflightEntry {
   dedupeKey: string;
   paragraph: Paragraph;
+  provider: TranslationProvider;
   targetLang: string;
   model: string;
   priority: TranslatePriority;
@@ -54,8 +107,11 @@ const activeControllers = new Set<AbortController>();
 const statusListeners = new Set<TranslatorStatusListener>();
 
 let activeCount = 0;
+let activeFreeCount = 0;
+let lastFreeRequestAt = 0;
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
 let cancelEpoch = 0;
+let consecutiveFailures = 0;
 let currentStatus: TranslatorStatus = { state: 'ok' };
 
 function createAbortError(message = '翻译请求已取消'): Error {
@@ -69,7 +125,10 @@ function isAbortError(err: unknown): boolean {
 }
 
 function isRetryableError(err: unknown): boolean {
-  return err instanceof DeepSeekHttpError && (err.status === 429 || err.status >= 500);
+  if (err instanceof DeepSeekHttpError || err instanceof FreeTranslateHttpError) {
+    return err.status === 429 || err.status >= 500;
+  }
+  return false;
 }
 
 function isFatalError(err: unknown): err is DeepSeekHttpError {
@@ -98,9 +157,64 @@ export function subscribeTranslatorStatus(listener: TranslatorStatusListener): (
 }
 
 export function resetTranslator(): void {
+  consecutiveFailures = 0;
   if (currentStatus.state === 'ok') return;
   currentStatus = { state: 'ok' };
   notifyStatus();
+}
+
+export function getConsecutiveFailuresForTests(): number {
+  return consecutiveFailures;
+}
+
+function recordSuccess(): void {
+  consecutiveFailures = 0;
+}
+
+function isCountableServiceFailure(err: unknown): boolean {
+  if (isAbortError(err)) return false;
+  if (err instanceof DeepSeekHttpError) {
+    return err.status === 429 || err.status >= 500;
+  }
+  if (err instanceof FreeTranslateHttpError) {
+    return err.status === 429 || err.status >= 500;
+  }
+  if (err instanceof Error) {
+    const msg = err.message;
+    // 仅统计网络/超时/服务不可用类别失败，不将用户取消计入
+    return (
+      msg.includes('超时') ||
+      msg.includes('网络') ||
+      msg.includes('无法连接') ||
+      msg.includes('暂时不可用') ||
+      msg.includes('读取服务商响应失败')
+    );
+  }
+  return false;
+}
+
+function recordFailureAndMaybeTrip(err: unknown): void {
+  if (isAbortError(err)) return;
+  if (isFatalError(err)) {
+    tripBreaker(err.status, err.message);
+    return;
+  }
+  if (
+    err instanceof FreeTranslateHttpError &&
+    (err.status === 401 || err.status === 403 || err.status === 404 || err.status === 429)
+  ) {
+    tripBreaker(err.status, err.message);
+    return;
+  }
+  if (!isCountableServiceFailure(err)) return;
+
+  consecutiveFailures++;
+  if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+    const reason = err instanceof Error ? err.message : '连续多次请求失败，已暂停翻译';
+    const statusCode =
+      err instanceof DeepSeekHttpError || err instanceof FreeTranslateHttpError ? err.status : 0;
+    tripBreaker(statusCode, reason);
+  }
 }
 
 export function tripBreaker(statusCode: number, reason: string): void {
@@ -123,16 +237,58 @@ export function tripBreaker(statusCode: number, reason: string): void {
   }
 }
 
+const TABLE_ROOT_RE = /^<(?:table|thead|tbody|tfoot|tr|td|th)\b/i;
+const CAPTION_ROOT_RE = /^<(?:figcaption|caption)\b/i;
+const TABLE_ANY_RE = /<table\b/i;
+const PRE_ANY_RE = /<pre\b/i;
+const CODE_BLOCK_RE = /<code\b[^>]*>[\s\S]*?<\/code>/gi;
+const HTML_TAG_RE = /<[^>]+>/g;
+
+/** 判断段落 HTML 是否为独立代码行/代码段（整段有效文本几乎全被 <code> 包裹，排除含行内 code 的正文） */
+function isStandaloneCodeBlock(html: string): boolean {
+  if (!/<code\b/i.test(html)) return false;
+  const outsideCode = html
+    .replace(CODE_BLOCK_RE, ' ')
+    .replace(HTML_TAG_RE, ' ')
+    .replace(/&nbsp;|&#160;/gi, ' ')
+    .replace(/\s+/g, '');
+  if (!outsideCode) return true;
+  // 若 <code> 外部仍包含完整英文词或中文字符，说明是夹杂行内代码的正常正文，必须保留翻译
+  if (/[a-zA-Z]{2,}|[\u4e00-\u9fff]/.test(outsideCode)) {
+    return false;
+  }
+  // 外部仅剩极短符号（如提示符 $ / > 或结尾标点）视为独立代码段
+  return outsideCode.length <= 3;
+}
+
 export function shouldSkipTranslation(paragraph: Pick<Paragraph, 'html' | 'text'>): boolean {
   const text = paragraph.text.trim();
   if (!text) return true;
-  const htmlLower = paragraph.html.trimStart().toLowerCase();
-  if (htmlLower.startsWith('<pre') || htmlLower.startsWith('<table')) return true;
-  if (!/[a-zA-Z]/.test(text)) return true;
 
-  const cjkMatches = text.match(/[\u4e00-\u9fff]/g);
+  const html = paragraph.html.trim();
+  const isCaption = CAPTION_ROOT_RE.test(html);
+
+  if (!isCaption) {
+    // 1. 表格元素（顶层表格标签，或包含 <table> 的容器块）
+    if (TABLE_ROOT_RE.test(html) || TABLE_ANY_RE.test(html)) {
+      return true;
+    }
+    // 2. 代码块元素（<pre>、包含 <pre> 的独立代码容器、或整段被 <code> 包裹的代码行）
+    if (PRE_ANY_RE.test(html) || isStandaloneCodeBlock(html)) {
+      return true;
+    }
+  }
+
+  // 3. 仅包含数字、标点、公式符号或 U+FFFD 占位符，不含完整英文词（≥2 字母）的无语义块
+  const cleanedText = text.replace(/\uFFFD/g, '').trim();
+  if (!cleanedText || !/[a-zA-Z]{2,}/.test(cleanedText)) {
+    return true;
+  }
+
+  // 4. 已以中文为主的段落无需再译
+  const cjkMatches = cleanedText.match(/[\u4e00-\u9fff]/g);
   if (cjkMatches && cjkMatches.length > 0) {
-    const englishWords = text.match(/[a-zA-Z]+/g);
+    const englishWords = cleanedText.match(/[a-zA-Z]+/g);
     if (!englishWords || cjkMatches.length >= englishWords.length) {
       return true;
     }
@@ -140,11 +296,18 @@ export function shouldSkipTranslation(paragraph: Pick<Paragraph, 'html' | 'text'
   return false;
 }
 
+export function isTranslatableBlock(paragraph: Pick<Paragraph, 'html' | 'text'>): boolean {
+  return !shouldSkipTranslation(paragraph);
+}
+
 export async function getCachedTranslation(
   hash: string,
   targetLang = DEFAULT_TARGET_LANG,
   model = DEFAULT_DEEPSEEK_MODEL,
 ): Promise<string | undefined> {
+  if (testDeps?.getCachedTranslation) {
+    return testDeps.getCachedTranslation(hash, targetLang, model);
+  }
   const record = await db.translations.get([hash, targetLang, model]);
   return record?.text;
 }
@@ -154,6 +317,9 @@ export async function getCachedTranslations(
   targetLang = DEFAULT_TARGET_LANG,
   model = DEFAULT_DEEPSEEK_MODEL,
 ): Promise<Map<string, string>> {
+  if (testDeps?.getCachedTranslations) {
+    return testDeps.getCachedTranslations(hashes, targetLang, model);
+  }
   const result = new Map<string, string>();
   if (hashes.length === 0) return result;
 
@@ -252,13 +418,22 @@ function scheduleDrain(): void {
 function takeNextBatch(): InflightEntry[] {
   if (pending.length === 0) return [];
 
-  // 优先从高优先级任务开始取批
-  let firstIdx = pending.findIndex((item) => item.priority === 'high');
+  // 优先从高优先级任务开始取批；若免费引擎已在并发上限则跳过免费任务
+  let firstIdx = pending.findIndex(
+    (item) => item.priority === 'high' && (item.provider === 'ai' || activeFreeCount < MAX_FREE_CONCURRENCY),
+  );
   if (firstIdx === -1) {
-    firstIdx = 0;
+    firstIdx = pending.findIndex(
+      (item) => item.provider === 'ai' || activeFreeCount < MAX_FREE_CONCURRENCY,
+    );
   }
+  if (firstIdx === -1) return [];
 
   const first = pending.splice(firstIdx, 1)[0];
+  if (first.provider !== 'ai') {
+    return [first];
+  }
+
   const batch: InflightEntry[] = [first];
   let totalChars = first.paragraph.text.length;
 
@@ -267,7 +442,9 @@ function takeNextBatch(): InflightEntry[] {
     const candidate = pending[i];
     const samePriority = candidate.priority === first.priority;
     const sameConfig =
-      candidate.targetLang === first.targetLang && candidate.model === first.model;
+      candidate.provider === first.provider &&
+      candidate.targetLang === first.targetLang &&
+      candidate.model === first.model;
     const nextChars = totalChars + candidate.paragraph.text.length;
 
     if (samePriority && sameConfig && nextChars <= MAX_BATCH_CHARS) {
@@ -289,12 +466,21 @@ function drain(): void {
     const batch = takeNextBatch();
     if (batch.length === 0) break;
 
+    const isFree = batch[0].provider !== 'ai';
     for (const entry of batch) {
       entry.state = 'running';
     }
     activeCount++;
-    void executeBatch(batch).finally(() => {
+    if (isFree) {
+      activeFreeCount++;
+    }
+
+    const runner = isFree ? executeFreeEntry(batch[0]) : executeBatch(batch);
+    void runner.finally(() => {
       activeCount--;
+      if (isFree) {
+        activeFreeCount--;
+      }
       drain();
     });
   }
@@ -330,10 +516,13 @@ async function callWithRetry<T>(fn: () => Promise<T>, signal: AbortSignal): Prom
       if (!isRetryableError(err) || attempt >= MAX_RETRIES) {
         throw err;
       }
-      const jitter = Math.floor(Math.random() * 300);
-      const delay = BASE_RETRY_DELAY_MS * 2 ** attempt + jitter;
+      const baseDelay = testDeps?.retryDelayMs ?? BASE_RETRY_DELAY_MS;
+      const jitter = baseDelay > 0 ? Math.floor(Math.random() * Math.min(300, baseDelay)) : 0;
+      const delay = baseDelay * 2 ** attempt + jitter;
       attempt++;
-      await sleep(delay, signal);
+      if (delay > 0) {
+        await sleep(delay, signal);
+      }
     }
   }
 }
@@ -399,6 +588,10 @@ async function saveTranslation(
   model: string,
   text: string,
 ): Promise<void> {
+  if (testDeps?.saveTranslation) {
+    await testDeps.saveTranslation(paragraphHash, targetLang, model, text);
+    return;
+  }
   await db.translations.put({
     paragraphHash,
     targetLang,
@@ -452,12 +645,64 @@ async function translateSingleEntry(
     }
 
     await saveTranslation(entry.paragraph.hash, entry.targetLang, entry.model, translated);
+    recordSuccess();
     resolveEntry(entry, translated);
   } catch (err) {
-    if (isFatalError(err)) {
-      tripBreaker(err.status, err.message);
-    }
+    recordFailureAndMaybeTrip(err);
     rejectEntry(entry, err);
+  }
+}
+
+async function executeFreeEntry(entry: InflightEntry): Promise<void> {
+  const controller = new AbortController();
+  activeControllers.add(controller);
+
+  try {
+    if (entry.waiters.size === 0) {
+      entry.state = 'settled';
+      inflight.delete(entry.dedupeKey);
+      return;
+    }
+    if (currentStatus.state === 'blocked') {
+      rejectEntry(entry, new Error(currentStatus.reason));
+      return;
+    }
+
+    // 免费接口防限流：确保相邻请求间隔至少 200ms
+    const elapsed = Date.now() - lastFreeRequestAt;
+    if (lastFreeRequestAt > 0 && elapsed < FREE_REQUEST_INTERVAL_MS) {
+      await sleep(FREE_REQUEST_INTERVAL_MS - elapsed, controller.signal);
+    }
+
+    if (entry.waiters.size === 0) {
+      entry.state = 'settled';
+      inflight.delete(entry.dedupeKey);
+      return;
+    }
+
+    lastFreeRequestAt = Date.now();
+    const translated = await callWithRetry(
+      () => translateWithGoogle(entry.paragraph.text, controller.signal),
+      controller.signal,
+    );
+
+    if (entry.waiters.size === 0) {
+      entry.state = 'settled';
+      inflight.delete(entry.dedupeKey);
+      return;
+    }
+
+    await saveTranslation(entry.paragraph.hash, entry.targetLang, entry.model, translated);
+    recordSuccess();
+    resolveEntry(entry, translated);
+  } catch (err) {
+    recordFailureAndMaybeTrip(err);
+    rejectEntry(entry, err);
+  } finally {
+    if (entry.state !== 'settled') {
+      rejectEntry(entry, new Error('翻译任务异常中止'));
+    }
+    activeControllers.delete(controller);
   }
 }
 
@@ -472,9 +717,10 @@ async function executeBatch(batch: InflightEntry[]): Promise<void> {
       return;
     }
 
+    const readSetting = testDeps?.getSetting ?? getSetting;
     const [savedKey, savedBaseUrl] = await Promise.all([
-      getSetting<string>(SETTING_DEEPSEEK_API_KEY),
-      getSetting<string>(SETTING_DEEPSEEK_BASE_URL),
+      readSetting<string>(SETTING_DEEPSEEK_API_KEY),
+      readSetting<string>(SETTING_DEEPSEEK_BASE_URL),
     ]);
 
     if (controller.signal.aborted) {
@@ -487,12 +733,19 @@ async function executeBatch(batch: InflightEntry[]): Promise<void> {
     const baseUrl = typeof savedBaseUrl === 'string' && savedBaseUrl.trim() ? savedBaseUrl.trim() : undefined;
 
     if (!apiKey) {
-      const err = new Error('请先在设置中填写 DeepSeek API Key');
+      const err = new Error('请先在设置中填写 API Key');
       for (const entry of batch) rejectEntry(entry, err);
       return;
     }
 
     const { targetLang, model } = batch[0];
+    if (isFreePresetAi(model, baseUrl)) {
+      const elapsed = Date.now() - lastFreeRequestAt;
+      if (lastFreeRequestAt > 0 && elapsed < FREE_REQUEST_INTERVAL_MS) {
+        await sleep(FREE_REQUEST_INTERVAL_MS - elapsed, controller.signal);
+      }
+      lastFreeRequestAt = Date.now();
+    }
     const texts = batch.map((item) => item.paragraph.text);
     const totalChars = texts.reduce((sum, t) => sum + t.length, 0);
     const maxTokens = Math.min(8192, Math.max(4096, Math.ceil(totalChars * 2)));
@@ -514,9 +767,7 @@ async function executeBatch(batch: InflightEntry[]): Promise<void> {
         controller.signal,
       );
     } catch (err) {
-      if (isFatalError(err)) {
-        tripBreaker(err.status, err.message);
-      }
+      recordFailureAndMaybeTrip(err);
       for (const entry of batch) {
         rejectEntry(entry, err);
       }
@@ -525,6 +776,7 @@ async function executeBatch(batch: InflightEntry[]): Promise<void> {
 
     const translations = parseBatchTranslations(batchRaw, batch.length);
     if (translations) {
+      recordSuccess();
       for (let i = 0; i < batch.length; i++) {
         const entry = batch[i];
         const translated = translations[i];
@@ -548,7 +800,19 @@ async function executeBatch(batch: InflightEntry[]): Promise<void> {
       }
       await translateSingleEntry(entry, apiKey, baseUrl, controller.signal);
     }
+  } catch (err) {
+    // 统一兜底：读取设置或写入缓存抛错时，保证结算全部未完成等待者，防止界面卡死
+    for (const entry of batch) {
+      if (entry.state !== 'settled') {
+        rejectEntry(entry, err);
+      }
+    }
   } finally {
+    for (const entry of batch) {
+      if (entry.state !== 'settled') {
+        rejectEntry(entry, new Error('翻译任务异常中止'));
+      }
+    }
     activeControllers.delete(controller);
   }
 }
@@ -569,8 +833,9 @@ export function requestTranslation(
     return Promise.reject(new Error(currentStatus.reason));
   }
 
+  const provider: TranslationProvider = options.provider ?? 'ai';
   const targetLang = options.targetLang?.trim() || DEFAULT_TARGET_LANG;
-  const model = options.model?.trim() || DEFAULT_DEEPSEEK_MODEL;
+  const model = getModelForProvider(provider, options.model);
   const priority: TranslatePriority = options.priority ?? 'low';
   const dedupeKey = makeDedupeKey(paragraph.hash, targetLang, model);
 
@@ -586,6 +851,7 @@ export function requestTranslation(
   const entry: InflightEntry = {
     dedupeKey,
     paragraph,
+    provider,
     targetLang,
     model,
     priority,

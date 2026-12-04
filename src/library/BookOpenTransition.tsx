@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { Book } from '../core/types';
 import { THEMES, useReaderSettings } from '../reader/useReaderSettings';
-import { getMorandiStyle, type BookOpenRect } from './coverTheme';
+import { getCoverPlaceholderStyle, type BookOpenRect } from './coverTheme';
 
 export interface BookOpenPayload {
   book: Book;
@@ -142,10 +142,10 @@ export default function BookOpenTransition({ payload, onCovered, onDone }: Props
       <div className="book-open-canvas" style={canvasStyle} />
       <div className="book-open-ghost" style={ghostStyle}>
         {book.cover ? (
-          <img className="book-cover-img" src={book.cover} alt="" />
+          <img className="book-cover-img" src={book.cover} alt="" decoding="async" />
         ) : (
-          <div className="book-cover-fallback" style={getMorandiStyle(book.id || book.title)}>
-            <span className="book-cover-rule" />
+          <div className="book-cover-fallback" style={getCoverPlaceholderStyle(book.title)}>
+            <span className="book-cover-frame" aria-hidden="true" />
             <div className="book-cover-title">{book.title}</div>
             {book.author && <div className="book-cover-author">{book.author}</div>}
           </div>

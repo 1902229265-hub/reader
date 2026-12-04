@@ -333,11 +333,7 @@ async function readCoverCandidate(
   const ext = imgPath.split('.').pop()?.toLowerCase() ?? '';
   if (!(ext in IMAGE_MIME)) return undefined;
   const entry = lookup(imgPath);
-  if (!entry) {
-    console.info('[epub-cover] ZIP 未命中候选路径:', imgPath);
-    return undefined;
-  }
-  console.info('[epub-cover] ZIP 命中候选路径:', imgPath, '->', entry.name);
+  if (!entry) return undefined;
   return readCoverFromEntry(entry, entry.name);
 }
 
@@ -408,7 +404,6 @@ async function extractCoverFromSpinePages(
 
     const srcs = collectPageImageSrcs(html);
     if (srcs.length === 0) continue;
-    console.info(`[epub-cover] spine 第 ${checkedPages} 页 (${pagePath}) 找到图片候选:`, srcs);
 
     let best: DecodedCover | undefined;
     let bestArea = 0;
@@ -437,9 +432,6 @@ async function extractCoverFromSpinePages(
     }
 
     if (best) {
-      console.info(
-        `[epub-cover] 命中 spine 第 ${checkedPages} 页封面 (${best.width}x${best.height})，Data URL 长度: ${best.dataUrl.length}`,
-      );
       return best.dataUrl;
     }
   }
@@ -470,12 +462,8 @@ async function extractCoverFromZipScan(zip: JSZip): Promise<string | undefined> 
 
   coverNamed.sort((a, b) => b.size - a.size);
   for (const item of coverNamed) {
-    console.info('[epub-cover] ZIP 扫描命中含 cover 图片:', item.path);
     const decoded = await readCoverFromEntry(item.file, item.path);
     if (decoded) {
-      console.info(
-        `[epub-cover] ZIP 兜底封面成功 (${decoded.width}x${decoded.height})，Data URL 长度: ${decoded.dataUrl.length}`,
-      );
       return decoded.dataUrl;
     }
   }
@@ -484,9 +472,6 @@ async function extractCoverFromZipScan(zip: JSZip): Promise<string | undefined> 
   for (const item of otherImages.slice(0, 8)) {
     const decoded = await readCoverFromEntry(item.file, item.path);
     if (decoded && decoded.width >= COVER_MIN_SIDE && decoded.height >= COVER_MIN_SIDE) {
-      console.info(
-        `[epub-cover] ZIP 最大图兜底成功 (${item.path}, ${decoded.width}x${decoded.height})，Data URL 长度: ${decoded.dataUrl.length}`,
-      );
       return decoded.dataUrl;
     }
   }
@@ -508,23 +493,6 @@ async function extractCover(
   opfPath: string,
   spineIds: string[],
 ): Promise<string | undefined> {
-  // 调试日志：打印 ZIP 内全部图片文件与 spine 前 3 项，方便排查封面缺失
-  const zipImages: string[] = [];
-  zip.forEach((relativePath, file) => {
-    if (file.dir) return;
-    const ext = relativePath.split('.').pop()?.toLowerCase() ?? '';
-    if (ext in IMAGE_MIME) zipImages.push(relativePath);
-  });
-  const firstSpinePaths = spineIds
-    .slice(0, 3)
-    .map((id) => manifest.get(id)?.href ?? `(missing:${id})`);
-  console.info('[epub-cover] 开始提取封面', {
-    opfPath,
-    firstSpinePaths,
-    zipImageCount: zipImages.length,
-    zipImagesSample: zipImages.slice(0, 30),
-  });
-
   // 1. spine 前 3 页
   const fromSpine = await extractCoverFromSpinePages(lookup, manifest, opfPath, spineIds);
   if (fromSpine) return fromSpine;
@@ -534,12 +502,8 @@ async function extractCover(
     if (!isImageManifestItem(item)) continue;
     if (item.properties.split(/\s+/).includes('cover-image')) {
       const p = resolvePath(opfPath, item.href);
-      console.info('[epub-cover] 尝试 EPUB3 cover-image:', p);
       const cover = await readAndCompressCover(lookup, p);
-      if (cover) {
-        console.info('[epub-cover] EPUB3 cover-image 成功，Data URL 长度:', cover.length);
-        return cover;
-      }
+      if (cover) return cover;
     }
   }
 
@@ -553,20 +517,12 @@ async function extractCover(
     const byId = manifest.get(content);
     if (byId && isImageManifestItem(byId)) {
       const p = resolvePath(opfPath, byId.href);
-      console.info('[epub-cover] 尝试 EPUB2 meta cover (byId):', p);
       const cover = await readAndCompressCover(lookup, p);
-      if (cover) {
-        console.info('[epub-cover] EPUB2 meta cover 成功，Data URL 长度:', cover.length);
-        return cover;
-      }
+      if (cover) return cover;
     }
     const directPath = resolvePath(opfPath, content);
-    console.info('[epub-cover] 尝试 EPUB2 meta cover (direct):', directPath);
     const direct = await readAndCompressCover(lookup, directPath);
-    if (direct) {
-      console.info('[epub-cover] EPUB2 meta cover (direct) 成功，Data URL 长度:', direct.length);
-      return direct;
-    }
+    if (direct) return direct;
   }
 
   // 3a. OPF manifest 中 id / href 包含 cover 的图片
@@ -574,12 +530,8 @@ async function extractCover(
     if (!isImageManifestItem(item)) continue;
     if (/cover/i.test(id) || /cover/i.test(item.href)) {
       const p = resolvePath(opfPath, item.href);
-      console.info('[epub-cover] 尝试 manifest cover 启发式:', p);
       const cover = await readAndCompressCover(lookup, p);
-      if (cover) {
-        console.info('[epub-cover] manifest cover 成功，Data URL 长度:', cover.length);
-        return cover;
-      }
+      if (cover) return cover;
     }
   }
 
@@ -587,7 +539,6 @@ async function extractCover(
   const fromZip = await extractCoverFromZipScan(zip);
   if (fromZip) return fromZip;
 
-  console.info('[epub-cover] 未提取到封面图，将使用莫兰迪默认封面');
   return undefined;
 }
 

@@ -1,73 +1,102 @@
-# React + TypeScript + Vite
+# 双语阅读器（Bilingual Reader）
 
-This template provides a minimal setup to get React working in Vite with HMR and some Oxlint rules.
+一款安静、离线优先的 EPUB 英文双语学习阅读器，支持 Web（PWA）与 macOS / Windows 桌面端（Tauri v2）。
 
-Currently, two official plugins are available:
+## 核心特性
 
-- [@vitejs/plugin-react](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react) uses [Oxc](https://oxc.rs)
-- [@vitejs/plugin-react-swc](https://github.com/vitejs/vite-plugin-react/blob/main/packages/plugin-react-swc) uses [SWC](https://swc.rs/)
+- **极简纸质书架**：支持点击导入或拖放多个 `.epub` 文件，自动提取并压缩封面图；提供「继续阅读」、筛选、排序、网格 / 列表视图与浅色 / 深色外观切换。
+- **连续滚动双语阅读**：支持「仅原文 / 双语对照 / 仅译文」三种模式、5 套护眼阅读主题与排版参数调节；向下滚动自动隐藏顶栏，表格与代码块默认跳过翻译。
+- **多翻译源与 AI 预设**：内置「谷歌翻译（免费）」以及 OpenAI 兼容的「自定义 AI」通道，提供 **智谱免费**、**硅基流动免费** 与 **DeepSeek** 一键预设。
+- **生词标注与生词本**：按英语水平自动标注生词，点击查看释义与语境例句，支持标为已掌握及导出 CSV / Anki（TSV）。
+- **本地存储与脱敏备份**：书籍、阅读进度、翻译缓存、生词本与 API Key 均仅保存在本地设备；支持导出 JSON 备份文件跨设备合并恢复（导出时自动脱敏，不包含 API Key）。
 
-## React Compiler
+---
 
-The React Compiler is not enabled on this template because of its impact on dev & build performances. To add it, see [this documentation](https://react.dev/learn/react-compiler/installation).
+## 快速开始
 
-## Expanding the Oxlint configuration
+### 桌面端安装（macOS / Windows）
 
-If you are developing a production application, we recommend enabling type-aware lint rules by installing `tsrs` and editing `.oxlintrc.json`:
+从 GitHub Releases 下载对应平台的安装包：
 
-```json
-{
-  "$schema": "./node_modules/oxlint/configuration_schema.json",
-  "plugins": ["react", "typescript", "oxc"],
-  "options": {
-    "typeAware": true
-  },
-  "rules": {
-    "react/rules-of-hooks": "error",
-    "react/only-export-components": ["warn", { "allowConstantExport": true }]
-  }
-}
+- **Windows**：下载 `.msi` 或 `.exe` 安装程序，双击按提示安装即可。
+- **macOS**：下载 `.dmg` 镜像，将应用拖入「应用程序」文件夹。
+  > **macOS 首次打开提示**：由于开源版本未购买 Apple 开发者公证签名，首次双击可能提示「无法验证开发者」或「已损坏」。可在「应用程序」中**右键点击应用 → 选择「打开」**，或在「系统设置 → 隐私与安全性」底部点击**「仍要打开」**完成信任。
+
+### Web / PWA 使用
+
+本项目前端为纯静态资源，运行 `npm run build` 后可将 `dist/` 目录部署到支持 HTTPS 的静态托管平台（如 Netlify、Cloudflare Pages）。
+
+> **桌面端与纯网页端差异说明**：
+> - **桌面端（Tauri）**内置受约束的 AI 专用转发通道（仅允许 `https://.../chat/completions` 与白名单 JSON 请求体，禁止内网地址与重定向），可直接请求多数不支持浏览器 CORS 的服务商。
+> - **纯网页端**由浏览器直连服务商接口，受浏览器跨域（CORS）策略限制；且 API Key 保存在浏览器本地存储中，前端代码运行环境可读取该密钥。
+> - 若本机开启了系统代理或 Fake-IP 代理（如 `198.18.0.0/15` 虚拟网段或由代理远端解析 DNS），本机无法约束代理远端的目标解析边界，请确保信任所用的代理服务。
+
+---
+
+## 翻译源配置教程
+
+打开任意书籍，点击右上角「设置」进入「翻译」分组：
+
+### 方案一：谷歌翻译（免费）
+
+- 在可访问 Google 的网络环境下，选择 **「谷歌翻译（免费）」**，点击「保存并应用」并开启「双语对照」即可使用，无需填写密钥。
+
+### 方案二：自定义 AI（国内直连推荐）
+
+在「翻译引擎」中选择 **「自定义 AI（需 API Key）」**，点击一键预设胶囊填写地址与模型，输入 API Key 后可先点「测试连接」验证，再点击「保存并应用」生效：
+
+#### 1. 智谱免费（GLM-4-Flash）
+1. 浏览器打开密钥页 `https://open.bigmodel.cn/usercenter/apikeys`，按平台当前提示完成注册、登录或认证；
+2. 新建并复制 API Key；
+3. 在设置中点击 **「智谱免费」** 预设（Base URL `https://open.bigmodel.cn/api/paas/v4`，模型 `glm-4-flash-250414`），粘贴密钥后点击「保存并应用」。
+
+#### 2. 硅基流动免费（Qwen3-8B）
+1. 浏览器打开 `https://cloud.siliconflow.cn`，按平台当前提示完成注册、登录或认证；
+2. 在左侧菜单进入「API 密钥」，新建并复制密钥；
+3. 在设置中点击 **「硅基流动免费」** 预设（Base URL `https://api.siliconflow.cn/v1`，模型 `Qwen/Qwen3-8B`），粘贴密钥后点击「保存并应用」。
+
+#### 3. DeepSeek（或其他 OpenAI 兼容接口）
+- 点击 **「DeepSeek」** 预设填入默认地址与 `deepseek-chat`，或手动填写任意兼容 `https://.../chat/completions` 的服务地址与模型名称。
+
+> **费用、隐私与缓存说明**：
+> - 注册、手机号验证、实名认证要求以及免费额度、模型价格和并发限制，均以各服务商当前官方规则为准。
+> - 开启翻译时，当前阅读段落文本将发送至所选服务商；译文会缓存在本地以减少重复请求，但切换模型、缓存未命中或失败重试时仍可能发起新请求。
+> - 取消翻译请求会立即结束界面等待并在后台异步中止连接，但无法保证远端服务商立即停止处理或不产生计费。
+
+---
+
+## 快捷键与数据备份
+
+### 快捷键
+
+| 快捷键 | 说明 |
+| --- | --- |
+| `Esc` | 关闭目录 / 设置 / 生词卡片 / 使用指南弹窗，或在阅读页唤出顶栏 |
+| `Tab` / `Enter` | 在书架页使用键盘聚焦并打开书籍 |
+
+### 数据备份与跨设备恢复
+
+- 点击书架顶栏的 **「备份与恢复」**，可导出包含生词本、阅读进度、翻译缓存与释义缓存的 JSON 备份文件；
+- 备份文件**不包含书籍原文**（换设备后重新导入同一本 EPUB 即可自动匹配进度）且**自动脱敏不含 API Key**；
+- 在新设备选择备份文件后，会先预览摘要并与本机数据合并，不会覆盖未冲突的本地记录。
+
+---
+
+## 本地开发
+
+需要 [Node.js](https://nodejs.org/)（建议 LTS 版本）：
+
+```bash
+# 安装依赖
+npm install
+
+# 启动本地开发服务器（仅监听本机回环 http://localhost:5173）
+npm run dev
+
+# 类型检查与代码检查
+npx tsc -b --noEmit
+npm run lint
+
+# 构建生产包（输出至 dist/）
+npm run build
 ```
-
-See the [Oxlint rules documentation](https://oxc.rs/docs/guide/usage/linter/rules) for the full list of rules and categories.
-
-## 部署
-
-本项目是纯静态 PWA 网站，不需要后端服务器。将打包生成的 `dist` 文件夹上传到任意支持 HTTPS 的静态托管平台即可在电脑和手机上打开并安装到主屏幕。
-
-### 第一步：在本地打包生成 `dist` 文件夹
-
-1. 确保电脑已安装 [Node.js](https://nodejs.org/)（建议 LTS 版本）。
-2. 打开终端（Windows 可用 PowerShell，Mac 可用「终端」），进入本项目文件夹。
-3. 如果是第一次在该电脑上运行，先安装依赖：
-   ```bash
-   npm install
-   ```
-4. 执行打包命令：
-   ```bash
-   npm run build
-   ```
-5. 命令完成后，项目根目录下会出现一个名为 `dist` 的文件夹，里面就是可以部署的全部静态文件。
-
-### 第二步：上传 `dist` 文件夹（二选一）
-
-#### 方式 A：部署到 Netlify（网页拖拽，最简单）
-
-1. 注册并登录 [Netlify](https://www.netlify.com/)。
-2. 在 Netlify 控制台新建站点，选择手动上传（或直接打开 [Netlify Drop](https://app.netlify.com/drop) 页面）。
-3. 把本地生成的整个 `dist` 文件夹直接拖入网页上传区域，按页面提示等待发布完成。
-4. 发布后会得到一个 `https://...netlify.app` 网址，打开即可使用；后续更新代码只需重新 `npm run build`，再按页面提示上传新的 `dist` 文件夹即可。
-
-#### 方式 B：部署到 Cloudflare Pages
-
-1. 注册并登录 [Cloudflare](https://dash.cloudflare.com/) 控制台。
-2. 进入 Workers & Pages（静态网站托管）页面，选择创建 Pages 项目并使用「直接上传（Direct Upload）」方式，按页面提示为项目命名。
-3. 将本地生成的 `dist` 文件夹拖入上传区域（或通过文件选择器选中 `dist`），按页面提示完成部署。
-4. 部署完成后会得到一个 `https://...pages.dev` 网址，访问即可使用。
-
-### 路径与使用注意事项
-
-- **根路径与子路径说明**：当前 `vite.config.ts` 中 PWA 的 `start_url` 和 `scope` 均设为 `'/'`，前提是部署在网站**根路径**（Netlify 和 Cloudflare Pages 默认均为根路径）。如果你准备部署到**子路径**（例如 GitHub Pages 的 `https://用户名.github.io/仓库名/`），需要同步修改 `vite.config.ts` 中的 `base` 选项以及 `manifest` 里的 `start_url`、`scope` 等路径后再重新打包。
-- **安装到主屏幕**：手机和电脑浏览器安装 PWA 需要通过 HTTPS 访问，Netlify 和 Cloudflare Pages 都会自动提供 HTTPS。
-- **数据存储**：导入的书籍、阅读进度、翻译缓存与 DeepSeek API Key 均只保存在各自设备的本地浏览器（IndexedDB）中，不会上传到托管服务器。
-

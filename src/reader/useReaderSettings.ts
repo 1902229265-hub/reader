@@ -5,6 +5,7 @@ import type { VocabLevel } from '../vocab/annotate';
 export type FontKey = 'serif' | 'sans' | 'system';
 export type ThemeKey = 'white' | 'sepia' | 'green' | 'dark' | 'black';
 export type TranslationMode = 'off' | 'bilingual' | 'translation';
+export type TranslationProvider = 'google' | 'ai';
 export type { VocabLevel };
 
 export const FONT_STACKS: Record<FontKey, string> = {
@@ -29,9 +30,26 @@ interface SettingsValues {
   pageWidth: number; // px，仅电脑上有明显效果
   theme: ThemeKey;
   translationMode: TranslationMode;
+  provider?: TranslationProvider;
+  model?: string;
   annotateEnabled: boolean;
   vocabLevel: VocabLevel;
   vocabFreqThreshold: number; // 自定义词频排名阈值
+}
+
+export function resolveAiModel(model?: string): string {
+  const trimmed = model?.trim();
+  return trimmed ? trimmed : 'deepseek-chat';
+}
+
+export function resolveTranslationProvider(
+  provider: TranslationProvider | string | undefined,
+  hasApiKey: boolean,
+): TranslationProvider {
+  if (provider === 'ai') return 'ai';
+  if (provider === 'google') return 'google';
+  if (typeof provider === 'string' && provider.trim() !== '') return 'google';
+  return hasApiKey ? 'ai' : 'google';
 }
 
 interface ReaderSettings extends SettingsValues {

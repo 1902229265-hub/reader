@@ -16,6 +16,7 @@ import type { Book, Chapter, Paragraph } from '../core/types';
 import { SETTING_DEEPSEEK_API_KEY } from '../translate/deepseek';
 import {
   getTranslatorStatus,
+  shouldSkipTranslation,
   subscribeTranslatorStatus,
   type TranslatorStatus,
 } from '../translate/translator';
@@ -24,8 +25,10 @@ import {
   cancelActiveTranslations,
   hydrateChapterTranslations,
   requestParagraphTranslation,
+  resetInMemoryTranslations,
   resetTranslationSession,
   retryParagraphTranslation,
+  setActiveTranslationConfig,
   useParagraphTranslation,
 } from '../translate/useTranslation';
 import {
@@ -41,7 +44,13 @@ import {
 } from '../vocab/useAnnotation';
 import WordCard, { closeWordCard, openWordCard, useWordCardOpen } from '../vocab/WordCard';
 import SettingsPanel from './SettingsPanel';
-import { FONT_STACKS, THEMES, useReaderSettings } from './useReaderSettings';
+import {
+  FONT_STACKS,
+  resolveAiModel,
+  resolveTranslationProvider,
+  THEMES,
+  useReaderSettings,
+} from './useReaderSettings';
 import type { TranslationMode } from './useReaderSettings';
 import './reader.css';
 
@@ -114,10 +123,13 @@ const ParagraphView = memo(function ParagraphView({
     ctx?.restoreAnchor();
   }, [trans, ann, ctx]);
 
+  const skipTrans = shouldSkipTranslation(paragraph);
   const isOnlyTrans = mode === 'translation';
-  const hasDone = trans.status === 'done';
-  const showOrig = mode === 'off' || mode === 'bilingual' || !hasDone;
-  const showTrans = mode !== 'off' && trans.status !== 'skipped' && trans.status !== 'idle';
+  const hasDone = !skipTrans && trans.status === 'done';
+  // 被跳过的表格与代码块在「仅译文」模式下仍原样保留原文，防止技术书代码/对照表消失
+  const showOrig = skipTrans || mode === 'off' || mode === 'bilingual' || !hasDone;
+  const showTrans =
+    !skipTrans && mode !== 'off' && trans.status !== 'skipped' && trans.status !== 'idle';
   const headingClass = hasDone ? getHeadingClass(paragraph.html) : '';
   const origHtml =
     annotateEnabled && !isOnlyTrans && ann.status === 'done' && ann.html
@@ -479,8 +491,25 @@ export default function ContinuousReader({ book, onClose }: Props) {
     [],
   );
 
+  const providerResolved = settings.provider !== undefined || hasApiKey !== null;
+  const effectiveProvider = resolveTranslationProvider(settings.provider, hasApiKey === true);
+  const effectiveModel = resolveAiModel(settings.model);
+  const [configVersion, setConfigVersion] = useState(0);
+
+  useEffect(() => {
+    if (!providerResolved) return;
+    const changed = setActiveTranslationConfig(effectiveProvider, effectiveModel);
+    if (changed && chaptersRef.current.length > 0) {
+      const allParas = chaptersRef.current.flatMap((ch) => ch.paragraphs);
+      void hydrateChapterTranslations(allParas);
+    }
+  }, [providerResolved, effectiveProvider, effectiveModel]);
+
   const canTranslate =
-    settings.translationMode !== 'off' && hasApiKey === true && translatorStatus.state === 'ok';
+    settings.translationMode !== 'off' &&
+    providerResolved &&
+    (effectiveProvider !== 'ai' || hasApiKey === true) &&
+    translatorStatus.state === 'ok';
   const canAnnotate =
     settings.annotateEnabled &&
     settings.translationMode !== 'translation' &&
@@ -597,6 +626,9 @@ export default function ContinuousReader({ book, onClose }: Props) {
     ready,
     canTranslate,
     canAnnotate,
+    effectiveProvider,
+    effectiveModel,
+    configVersion,
     settings.vocabLevel,
     settings.vocabFreqThreshold,
   ]);
@@ -736,9 +768,14 @@ export default function ContinuousReader({ book, onClose }: Props) {
   const lastLoaded = chapters[chapters.length - 1];
   const atEnd = !!lastLoaded && lastLoaded.index === total - 1;
 
-  const needsAi = settings.translationMode !== 'off' || settings.annotateEnabled;
-  const showNoKeyBanner = needsAi && hasApiKey === false;
-  const showBlockedBanner = needsAi && !showNoKeyBanner && translatorStatus.state === 'blocked';
+  const needsAiKey =
+    (settings.translationMode !== 'off' && providerResolved && effectiveProvider === 'ai') ||
+    settings.annotateEnabled;
+  const showNoKeyBanner = needsAiKey && hasApiKey === false;
+  const showBlockedBanner =
+    (settings.translationMode !== 'off' || settings.annotateEnabled) &&
+    !showNoKeyBanner &&
+    translatorStatus.state === 'blocked';
   const effectiveBarHidden = barHidden && panel === 'none' && !isWordCardOpen;
 
   const onRootMouseMove = (e: ReactMouseEvent<HTMLDivElement>) => {
@@ -818,7 +855,19 @@ export default function ContinuousReader({ book, onClose }: Props) {
             }}
           />
         )}
-        {panel === 'settings' && <SettingsPanel onApiConfigSaved={() => void checkApiKey()} />}
+        {panel === 'settings' && (
+          <SettingsPanel
+            onApiConfigSaved={() => {
+              void checkApiKey();
+              resetInMemoryTranslations();
+              if (chaptersRef.current.length > 0) {
+                const allParas = chaptersRef.current.flatMap((ch) => ch.paragraphs);
+                void hydrateChapterTranslations(allParas);
+              }
+              setConfigVersion((v) => v + 1);
+            }}
+          />
+        )}
         {panel === 'toc' && (
           <div className="panel toc">
             {book.chapters.map((c) => (

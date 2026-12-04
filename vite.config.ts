@@ -1,20 +1,28 @@
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vite'
 import { VitePWA } from 'vite-plugin-pwa'
+import { createAiProxyMiddleware } from './vite-ai-proxy.ts'
 
 const isTauri = Boolean(process.env.TAURI_ENV_PLATFORM)
+const DEV_PORT = 5173
 
 // https://vite.dev/config/
 export default defineConfig({
   clearScreen: false,
   server: {
-    port: 5173,
+    port: DEV_PORT,
     strictPort: true,
     watch: {
       ignored: ['**/src-tauri/**'],
     },
   },
   plugins: [
+    {
+      name: 'constrained-ai-dev-proxy',
+      configureServer(server) {
+        server.middlewares.use(createAiProxyMiddleware({ port: DEV_PORT }))
+      },
+    },
     react(),
     ...(!isTauri
       ? [
@@ -23,6 +31,7 @@ export default defineConfig({
             workbox: {
               // 词表文件较大，不在安装时预缓存，仅在首次使用时按需 fetch 并存入 IndexedDB
               globIgnores: ['**/data/**'],
+              navigateFallbackDenylist: [/^\/api\//],
             },
             includeAssets: [
               'favicon.svg',

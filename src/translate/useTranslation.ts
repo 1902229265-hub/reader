@@ -1,8 +1,11 @@
 import { useCallback, useSyncExternalStore } from 'react';
 import type { Paragraph } from '../core/types';
+import type { TranslationProvider } from '../reader/useReaderSettings';
 import {
   cancelAllTranslations,
+  DEFAULT_TARGET_LANG,
   getCachedTranslations,
+  getModelForProvider,
   getTranslatorStatus,
   requestTranslation,
   shouldSkipTranslation,
@@ -31,6 +34,34 @@ const listeners = new Map<string, Set<() => void>>();
 const activeRequests = new Map<string, ActiveRequest>();
 
 let sessionEpoch = 0;
+let activeProvider: TranslationProvider = 'google';
+let activeModel = 'deepseek-chat';
+
+export function setActiveTranslationConfig(
+  provider: TranslationProvider,
+  model?: string,
+): boolean {
+  const normalizedModel = model?.trim() || 'deepseek-chat';
+  if (activeProvider === provider && activeModel === normalizedModel) return false;
+  activeProvider = provider;
+  activeModel = normalizedModel;
+  resetInMemoryTranslations();
+  return true;
+}
+
+export function resetInMemoryTranslations(): void {
+  sessionEpoch++;
+  for (const [hash, req] of Array.from(activeRequests.entries())) {
+    req.controller.abort();
+    activeRequests.delete(hash);
+  }
+  cancelAllTranslations();
+  const prevKeys = Array.from(states.keys());
+  states.clear();
+  for (const hash of prevKeys) {
+    notify(hash);
+  }
+}
 
 function notify(hash: string): void {
   const set = listeners.get(hash);
@@ -98,19 +129,23 @@ export function useParagraphTranslation(hash: string): ParagraphTranslationState
  * 使段落挂载时即拥有最终译文与高度。
  */
 export async function hydrateChapterTranslations(paragraphs: Paragraph[]): Promise<void> {
+  const myEpoch = sessionEpoch;
   const hashesToQuery: string[] = [];
   for (const p of paragraphs) {
-    const existing = states.get(p.hash);
-    if (existing?.status === 'done' || existing?.status === 'skipped') continue;
     if (shouldSkipTranslation(p)) {
       setState(p.hash, SKIPPED_STATE);
-    } else {
-      hashesToQuery.push(p.hash);
+      continue;
     }
+    const existing = states.get(p.hash);
+    if (existing?.status === 'done' || existing?.status === 'skipped') continue;
+    hashesToQuery.push(p.hash);
   }
 
   if (hashesToQuery.length === 0) return;
-  const cached = await getCachedTranslations(hashesToQuery);
+  const modelKey = getModelForProvider(activeProvider, activeModel);
+  const cached = await getCachedTranslations(hashesToQuery, DEFAULT_TARGET_LANG, modelKey);
+  // 异步读取 IndexedDB 返回后比对配置代次，防止旧配置缓存回填串用
+  if (myEpoch !== sessionEpoch) return;
   for (const [hash, text] of cached.entries()) {
     setState(hash, { status: 'done', text, fresh: false });
   }
@@ -139,6 +174,8 @@ export function requestParagraphTranslation(
       existingReq.priority = 'high';
       // 触发 translator 内部的优先级提升；结果仍由原请求处理
       void requestTranslation(paragraph, {
+        provider: activeProvider,
+        model: activeModel,
         priority: 'high',
         signal: existingReq.controller.signal,
       }).catch(() => {});
@@ -151,7 +188,12 @@ export function requestParagraphTranslation(
   activeRequests.set(hash, { controller, priority });
   setState(hash, LOADING_STATE);
 
-  void requestTranslation(paragraph, { priority, signal: controller.signal })
+  void requestTranslation(paragraph, {
+    provider: activeProvider,
+    model: activeModel,
+    priority,
+    signal: controller.signal,
+  })
     .then((text) => {
       if (myEpoch !== sessionEpoch) return;
       if (activeRequests.get(hash)?.controller !== controller) return;
