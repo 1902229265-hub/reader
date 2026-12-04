@@ -61,8 +61,11 @@ export async function importBookFile(
 
   if (format === 'pdf') {
     if (buffer.byteLength > FORMAT_MAX_BYTES.pdf) {
-      const limitMb = Math.round(FORMAT_MAX_BYTES.pdf / (1024 * 1024));
-      throw new PdfImportError('FILE_TOO_LARGE', `文件过大，PDF 格式最大支持 ${limitMb}MB`);
+      console.error('[pdf] 文件体积超限：', {
+        byteLength: buffer.byteLength,
+        limit: FORMAT_MAX_BYTES.pdf,
+      });
+      throw new PdfImportError('FILE_TOO_LARGE', '这个 PDF 文件太大，暂时无法导入');
     }
 
     onProgress?.('正在校验 PDF 文件…', {
@@ -73,7 +76,7 @@ export async function importBookFile(
 
     const bookId = (await sha256Hex(buffer)).slice(0, 32);
     if (signal?.aborted) {
-      throw new PdfImportError('CANCELLED', '已取消 PDF 导入');
+      throw new PdfImportError('CANCELLED', '已取消导入');
     }
 
     // 启动 PDF.js 前先判重短路，避免重复解析大 PDF

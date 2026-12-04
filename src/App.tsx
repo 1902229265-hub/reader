@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { requestPersistentStorage } from './core/db';
+import { recoverStalePdfImports } from './core/library';
 import type { Book } from './core/types';
 import BackupPage from './library/BackupPage';
 import BookOpenTransition, { type BookTransitionPayload } from './library/BookOpenTransition';
@@ -22,6 +23,13 @@ export default function App() {
 
   useEffect(() => {
     void requestPersistentStorage();
+    void recoverStalePdfImports()
+      .then((res) => {
+        console.info('[pdf-recovery] 启动恢复检查完成：', res);
+      })
+      .catch((err) => {
+        console.error('[pdf-recovery] 启动恢复检查失败：', err);
+      });
   }, []);
 
   const handleOpenBook = useCallback((book: Book, rect?: BookOpenRect) => {

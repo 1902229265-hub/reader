@@ -682,11 +682,16 @@ export function analyzePdfPageIncremental(
 
   const itemCount = page.items.length;
   if (itemCount > budget.maxItemsPerPage) {
-    throw new PdfImportError(
-      'PAGE_TOO_COMPLEX',
-      `第 ${page.pageNumber} 页版面过于复杂（文本项 ${itemCount} 超出上限 ${budget.maxItemsPerPage}）`,
-      { pageNumber: page.pageNumber, itemCount, limit: budget.maxItemsPerPage },
-    );
+    console.error('[pdf] 单页文本项超限：', {
+      pageNumber: page.pageNumber,
+      itemCount,
+      limit: budget.maxItemsPerPage,
+    });
+    throw new PdfImportError('PAGE_TOO_COMPLEX', '这个 PDF 里有页面过于复杂，无法导入', {
+      pageNumber: page.pageNumber,
+      itemCount,
+      limit: budget.maxItemsPerPage,
+    });
   }
 
   let rawCharCount = 0;
@@ -694,11 +699,16 @@ export function analyzePdfPageIncremental(
     rawCharCount += it.str.length;
   }
   if (rawCharCount > budget.maxCharsPerPage) {
-    throw new PdfImportError(
-      'PAGE_TOO_COMPLEX',
-      `第 ${page.pageNumber} 页字符数过多（${rawCharCount} 超出单页上限 ${budget.maxCharsPerPage}）`,
-      { pageNumber: page.pageNumber, charCount: rawCharCount, limit: budget.maxCharsPerPage },
-    );
+    console.error('[pdf] 单页字符数超限：', {
+      pageNumber: page.pageNumber,
+      charCount: rawCharCount,
+      limit: budget.maxCharsPerPage,
+    });
+    throw new PdfImportError('PAGE_TOO_COMPLEX', '这个 PDF 里有页面过于复杂，无法导入', {
+      pageNumber: page.pageNumber,
+      charCount: rawCharCount,
+      limit: budget.maxCharsPerPage,
+    });
   }
 
   const lines = clusterPageLines(page, cfg);

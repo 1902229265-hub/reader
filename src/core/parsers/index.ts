@@ -248,8 +248,11 @@ export function assertFileSizeBeforeRead(file: File): void {
   const ext = getFileExtension(file.name);
   const isPdf = ext === 'pdf' || (file.type ?? '').toLowerCase() === 'application/pdf';
   if (isPdf && file.size > DEFAULT_PDF_IMPORT_BUDGET.maxFileBytes) {
-    const limitMb = Math.round(DEFAULT_PDF_IMPORT_BUDGET.maxFileBytes / MB);
-    throw new PdfImportError('FILE_TOO_LARGE', `文件过大，PDF 格式最大支持 ${limitMb}MB`);
+    console.error('[pdf] 文件体积超限：', {
+      size: file.size,
+      limit: DEFAULT_PDF_IMPORT_BUDGET.maxFileBytes,
+    });
+    throw new PdfImportError('FILE_TOO_LARGE', '这个 PDF 文件太大，暂时无法导入');
   }
   const maxAny = Math.max(...Object.values(FORMAT_MAX_BYTES));
   if (file.size > maxAny) {
@@ -263,7 +266,8 @@ function assertFileSize(format: BookFormat, byteLength: number): void {
   if (byteLength > limit) {
     const limitMb = Math.round(limit / MB);
     if (format === 'pdf') {
-      throw new PdfImportError('FILE_TOO_LARGE', `文件过大，PDF 格式最大支持 ${limitMb}MB`);
+      console.error('[pdf] 文件体积超限：', { byteLength, limit });
+      throw new PdfImportError('FILE_TOO_LARGE', '这个 PDF 文件太大，暂时无法导入');
     }
     throw new Error(`文件过大，${format.toUpperCase()} 格式最大支持 ${limitMb}MB`);
   }

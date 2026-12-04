@@ -18,7 +18,7 @@ import {
 } from './pdfLayout';
 import type { ParsedBook } from './types';
 
-const NO_READABLE_TEXT_ERROR = '未提取到可读正文，可能是扫描件或文字编码不受支持';
+const NO_READABLE_TEXT_ERROR = '没有找到可读的文字，可能是扫描版 PDF';
 const YIELD_INTERVAL_MS = 50;
 const PDF_LOAD_TIMEOUT_MS = 30_000;
 const COVER_TARGET_WIDTH = 300;
@@ -130,7 +130,7 @@ function getBaseUrl(): string {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
-    throw new PdfImportError('CANCELLED', '已取消 PDF 导入');
+    throw new PdfImportError('CANCELLED', '已取消导入');
   }
 }
 
@@ -289,7 +289,8 @@ async function readPageTextItemsStreaming(
   const checkGuards = () => {
     throwIfAborted(signal);
     if (performance.now() > deadline) {
-      throw new PdfImportError('TIMEOUT', `第 ${pageNumber} 页解析超时（>${timeoutMs}ms）`, {
+      console.error('[pdf] 单页提取超时：', { pageNumber, timeoutMs });
+      throw new PdfImportError('TIMEOUT', '这个 PDF 处理时间太长，已停止', {
         pageNumber,
         timeoutMs,
       });
@@ -303,18 +304,28 @@ async function readPageTextItemsStreaming(
       out.push(converted);
       charCount += converted.str.length;
       if (out.length > maxItemsPerPage) {
-        throw new PdfImportError(
-          'PAGE_TOO_COMPLEX',
-          `第 ${pageNumber} 页版面过于复杂（文本项超出上限 ${maxItemsPerPage}）`,
-          { pageNumber, itemCount: out.length, limit: maxItemsPerPage },
-        );
+        console.error('[pdf] 单页文本项超限：', {
+          pageNumber,
+          itemCount: out.length,
+          limit: maxItemsPerPage,
+        });
+        throw new PdfImportError('PAGE_TOO_COMPLEX', '这个 PDF 里有页面过于复杂，无法导入', {
+          pageNumber,
+          itemCount: out.length,
+          limit: maxItemsPerPage,
+        });
       }
       if (charCount > maxCharsPerPage) {
-        throw new PdfImportError(
-          'PAGE_TOO_COMPLEX',
-          `第 ${pageNumber} 页字符数过多（超出单页上限 ${maxCharsPerPage}）`,
-          { pageNumber, charCount, limit: maxCharsPerPage },
-        );
+        console.error('[pdf] 单页字符数超限：', {
+          pageNumber,
+          charCount,
+          limit: maxCharsPerPage,
+        });
+        throw new PdfImportError('PAGE_TOO_COMPLEX', '这个 PDF 里有页面过于复杂，无法导入', {
+          pageNumber,
+          charCount,
+          limit: maxCharsPerPage,
+        });
       }
     }
   };
@@ -331,8 +342,9 @@ async function readPageTextItemsStreaming(
           reader.read(),
           new Promise<never>((_, reject) => {
             timerId = setTimeout(() => {
+              console.error('[pdf] 流式单页提取超时：', { pageNumber, timeoutMs });
               reject(
-                new PdfImportError('TIMEOUT', `第 ${pageNumber} 页解析超时（>${timeoutMs}ms）`, {
+                new PdfImportError('TIMEOUT', '这个 PDF 处理时间太长，已停止', {
                   pageNumber,
                   timeoutMs,
                 }),
@@ -364,8 +376,9 @@ async function readPageTextItemsStreaming(
     page.getTextContent(),
     new Promise<never>((_, reject) => {
       timerId = setTimeout(() => {
+        console.error('[pdf] 单页提取超时：', { pageNumber, timeoutMs });
         reject(
-          new PdfImportError('TIMEOUT', `第 ${pageNumber} 页解析超时（>${timeoutMs}ms）`, {
+          new PdfImportError('TIMEOUT', '这个 PDF 处理时间太长，已停止', {
             pageNumber,
             timeoutMs,
           }),
@@ -412,19 +425,20 @@ export async function openPdfJsSource(
 
     const timeoutPromise = new Promise<never>((_, reject) => {
       loadTimeoutId = setTimeout(() => {
-        reject(new PdfImportError('TIMEOUT', 'PDF 解析超时，请检查文件或刷新页面后重试'));
+        console.error('[pdf] 文档加载超时：', { timeoutMs });
+        reject(new PdfImportError('TIMEOUT', '这个 PDF 处理时间太长，已停止'));
       }, timeoutMs);
     });
 
     const abortPromise = signal
       ? new Promise<never>((_, reject) => {
           if (signal.aborted) {
-            reject(new PdfImportError('CANCELLED', '已取消 PDF 导入'));
+            reject(new PdfImportError('CANCELLED', '已取消导入'));
             return;
           }
           signal.addEventListener(
             'abort',
-            () => reject(new PdfImportError('CANCELLED', '已取消 PDF 导入')),
+            () => reject(new PdfImportError('CANCELLED', '已取消导入')),
             { once: true },
           );
         })
@@ -543,8 +557,8 @@ export async function parsePdf(
 ): Promise<ParsedBook> {
   const budget: PdfImportBudget = { ...DEFAULT_PDF_IMPORT_BUDGET, ...options?.budget };
   if (file.size > budget.maxFileBytes) {
-    const limitMb = Math.round(budget.maxFileBytes / (1024 * 1024));
-    throw new PdfImportError('FILE_TOO_LARGE', `文件过大，PDF 格式最大支持 ${limitMb}MB`);
+    console.error('[pdf] 文件体积超限：', { size: file.size, limit: budget.maxFileBytes });
+    throw new PdfImportError('FILE_TOO_LARGE', '这个 PDF 文件太大，暂时无法导入');
   }
 
   throwIfAborted(options?.signal);
@@ -604,7 +618,8 @@ export async function parsePdf(
     for (let pageNum = 1; pageNum <= numPages; pageNum++) {
       throwIfAborted(options?.signal);
       if (performance.now() > totalDeadline) {
-        throw new PdfImportError('TIMEOUT', 'PDF 解析总耗时超出上限，已中止');
+        console.error('[pdf] 解析总耗时超限：', { maxTotalTimeoutMs: budget.maxTotalTimeoutMs });
+        throw new PdfImportError('TIMEOUT', '这个 PDF 处理时间太长，已停止');
       }
 
       if (pageNum === 1 || pageNum === numPages || performance.now() - lastYield >= YIELD_INTERVAL_MS) {

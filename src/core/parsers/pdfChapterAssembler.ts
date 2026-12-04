@@ -132,20 +132,28 @@ export class PdfChapterAssembler {
     this.removedHeaderFooterCount += out.removedHeaderFooterCount;
 
     if (out.charCount > this.budget.maxSingleBlockChars) {
-      throw new PdfImportError(
-        'CHAPTER_BUDGET_EXCEEDED',
-        `第 ${page.pageNumber} 页单页文本块超出安全上限（${out.charCount} > ${this.budget.maxSingleBlockChars}）`,
-        { pageNumber: page.pageNumber, charCount: out.charCount, limit: this.budget.maxSingleBlockChars },
-      );
+      console.error('[pdf] 单页文本块超限：', {
+        pageNumber: page.pageNumber,
+        charCount: out.charCount,
+        limit: this.budget.maxSingleBlockChars,
+      });
+      throw new PdfImportError('CHAPTER_BUDGET_EXCEEDED', '这个 PDF 内容太多，暂时无法导入', {
+        pageNumber: page.pageNumber,
+        charCount: out.charCount,
+        limit: this.budget.maxSingleBlockChars,
+      });
     }
 
     this.totalChars += out.charCount;
     if (this.totalChars > this.budget.maxTotalChars) {
-      throw new PdfImportError(
-        'CHAR_BUDGET_EXCEEDED',
-        `PDF 累计文本超出安全上限（${this.totalChars} > ${this.budget.maxTotalChars} 字符）`,
-        { totalChars: this.totalChars, limit: this.budget.maxTotalChars },
-      );
+      console.error('[pdf] 累计字符超限：', {
+        totalChars: this.totalChars,
+        limit: this.budget.maxTotalChars,
+      });
+      throw new PdfImportError('CHAR_BUDGET_EXCEEDED', '这个 PDF 内容太多，暂时无法导入', {
+        totalChars: this.totalChars,
+        limit: this.budget.maxTotalChars,
+      });
     }
 
     if (out.hasBodyText) {
@@ -195,10 +203,7 @@ export class PdfChapterAssembler {
 
     const readable = this.records.filter((r) => !isDeterministicPageMarker(r.text));
     if (readable.length === 0) {
-      throw new PdfImportError(
-        'NO_READABLE_TEXT',
-        '未提取到可读正文，可能是扫描件或文字编码不受支持',
-      );
+      throw new PdfImportError('NO_READABLE_TEXT', '没有找到可读的文字，可能是扫描版 PDF');
     }
 
     const { strategy, slices } = this.partitionIntoChapters(readable);
@@ -251,10 +256,7 @@ export class PdfChapterAssembler {
     }
 
     if (chapters.length === 0) {
-      throw new PdfImportError(
-        'NO_READABLE_TEXT',
-        '未提取到可读正文，可能是扫描件或文字编码不受支持',
-      );
+      throw new PdfImportError('NO_READABLE_TEXT', '没有找到可读的文字，可能是扫描版 PDF');
     }
 
     this.totalParagraphs = globalParaCount;
@@ -416,11 +418,16 @@ export class PdfChapterAssembler {
 
     for (const rec of slice.records) {
       if (rec.text.length > this.budget.maxSingleBlockChars) {
-        throw new PdfImportError(
-          'CHAPTER_BUDGET_EXCEEDED',
-          `第 ${rec.startPage} 页单个文本块超出安全上限（${rec.text.length} > ${this.budget.maxSingleBlockChars}）`,
-          { pageNumber: rec.startPage, charCount: rec.text.length, limit: this.budget.maxSingleBlockChars },
-        );
+        console.error('[pdf] 单块文本超限：', {
+          pageNumber: rec.startPage,
+          charCount: rec.text.length,
+          limit: this.budget.maxSingleBlockChars,
+        });
+        throw new PdfImportError('CHAPTER_BUDGET_EXCEEDED', '这个 PDF 内容太多，暂时无法导入', {
+          pageNumber: rec.startPage,
+          charCount: rec.text.length,
+          limit: this.budget.maxSingleBlockChars,
+        });
       }
 
       const exceedsPages = rec.startPage >= windowStartPage + step;

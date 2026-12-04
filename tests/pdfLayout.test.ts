@@ -261,14 +261,14 @@ test('PDF 端到端：代码生成极简文字版 PDF 可正常解析，扫描�
   const scannedBytes = buildMinimalPdf(['', '']);
   await assert.rejects(
     () => parseBookFile(new File([scannedBytes], 'scanned.pdf')),
-    /未提取到可读正文，可能是扫描件或文字编码不受支持/,
+    /没有找到可读的文字，可能是扫描版 PDF/,
   );
 
   // 仅含独立页码标记（1 / - 2 - / Page 3 / 4/10）的扫描件也应判定为无可读正文
   const onlyPageNumBytes = buildMinimalPdf(['1', '- 2 -', 'Page 3', '4/10']);
   await assert.rejects(
     () => parseBookFile(new File([onlyPageNumBytes], 'only-pagenums.pdf')),
-    /未提取到可读正文，可能是扫描件或文字编码不受支持/,
+    /没有找到可读的文字，可能是扫描版 PDF/,
   );
 
   // 损坏 PDF

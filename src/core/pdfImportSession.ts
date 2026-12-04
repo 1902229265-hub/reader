@@ -279,7 +279,7 @@ export function createDexieImportDbAdapter(): PdfImportDbAdapter {
 
 function throwIfAborted(signal?: AbortSignal): void {
   if (signal?.aborted) {
-    throw new PdfImportError('CANCELLED', '已取消 PDF 导入');
+    throw new PdfImportError('CANCELLED', '已取消导入');
   }
 }
 
@@ -293,7 +293,8 @@ function isQuotaError(err: unknown): boolean {
 function wrapDbError(err: unknown): never {
   if (err instanceof PdfImportError) throw err;
   if (isQuotaError(err)) {
-    throw new PdfImportError('STORAGE_QUOTA_EXCEEDED', '本地存储空间不足，无法保存 PDF');
+    console.error('[pdf] 存储空间不足（QuotaExceededError）：', err);
+    throw new PdfImportError('STORAGE_QUOTA_EXCEEDED', '存储空间不足，无法导入这个 PDF');
   }
   throw err;
 }
@@ -454,10 +455,12 @@ function planChaptersFromMeta(
 
     for (const m of slice.metas) {
       if (m.charLen > budget.maxSingleBlockChars) {
-        throw new PdfImportError(
-          'CHAPTER_BUDGET_EXCEEDED',
-          `第 ${m.startPage} 页单个文本块超出安全上限（${m.charLen} > ${budget.maxSingleBlockChars}）`,
-        );
+        console.error('[pdf] 单块文本超限：', {
+          pageNumber: m.startPage,
+          charLen: m.charLen,
+          limit: budget.maxSingleBlockChars,
+        });
+        throw new PdfImportError('CHAPTER_BUDGET_EXCEEDED', '这个 PDF 内容太多，暂时无法导入');
       }
       const exceedsPages = m.startPage >= windowStart + step;
       const exceedsChars = buf.length > 0 && bufChars + m.charLen > budget.maxChapterChars;
@@ -516,7 +519,17 @@ export async function recoverStalePdfImports(
   }
 
   for (const { key, value: manifest } of manifests) {
-    if (!manifest.runId || !manifest.stagePrefix.startsWith(PDF_STAGE_PREFIX)) {
+    if (
+      !key.startsWith(PDF_IMPORT_MANIFEST_PREFIX) ||
+      !manifest.runId ||
+      typeof manifest.stagePrefix !== 'string' ||
+      !manifest.stagePrefix.startsWith(PDF_STAGE_PREFIX) ||
+      typeof manifest.rawBookId !== 'string' ||
+      !manifest.rawBookId.startsWith(PDF_STAGE_PREFIX) ||
+      typeof manifest.readyBookId !== 'string' ||
+      !manifest.readyBookId.startsWith(PDF_STAGE_PREFIX)
+    ) {
+      console.warn('[pdf-recovery] 跳过非法暂存清单（前缀校验不通过）：', key, manifest);
       continue;
     }
     try {
@@ -632,7 +645,10 @@ async function runSinglePassFallbackImport(
   for (let pageNum = 1; pageNum <= numPages; pageNum++) {
     throwIfAborted(signal);
     if (performance.now() > totalDeadline) {
-      throw new PdfImportError('TIMEOUT', 'PDF 解析总耗时超出上限，已中止');
+      console.error('[pdf] 降级路径总耗时超限：', {
+        maxTotalTimeoutMs: fallbackBudget.maxTotalTimeoutMs,
+      });
+      throw new PdfImportError('TIMEOUT', '这个 PDF 处理时间太长，已停止');
     }
     if (pageNum === 1 || pageNum === numPages || performance.now() - lastYield >= YIELD_INTERVAL_MS) {
       const pct = Math.min(90, Math.round(5 + (pageNum / numPages) * 85));
@@ -835,10 +851,11 @@ export async function runBatchedPdfImport(
         const approxBytes = parasToWrite.reduce((sum, p) => sum + p.text.length * 2 + 64, 128);
         stagingBytes += approxBytes;
         if (stagingBytes > budget.maxStagingBytes) {
-          throw new PdfImportError(
-            'STORAGE_QUOTA_EXCEEDED',
-            `PDF 暂存数据量超出上限（最大 ${Math.round(budget.maxStagingBytes / (1024 * 1024))}MB）`,
-          );
+          console.error('[pdf] 暂存数据量超限（:raw）：', {
+            stagingBytes,
+            limit: budget.maxStagingBytes,
+          });
+          throw new PdfImportError('STORAGE_QUOTA_EXCEEDED', '存储空间不足，无法导入这个 PDF');
         }
 
         const stageChapter: Chapter = {
@@ -879,7 +896,10 @@ export async function runBatchedPdfImport(
       for (let pageNum = 1; pageNum <= numPages; pageNum++) {
         throwIfAborted(signal);
         if (performance.now() > totalDeadline) {
-          throw new PdfImportError('TIMEOUT', 'PDF 解析总耗时超出上限，已中止');
+          console.error('[pdf] 分批解析总耗时超限：', {
+            maxTotalTimeoutMs: budget.maxTotalTimeoutMs,
+          });
+          throw new PdfImportError('TIMEOUT', '这个 PDF 处理时间太长，已停止');
         }
 
         if (
@@ -920,18 +940,21 @@ export async function runBatchedPdfImport(
         });
 
         if (out.charCount > budget.maxSingleBlockChars) {
-          throw new PdfImportError(
-            'CHAPTER_BUDGET_EXCEEDED',
-            `第 ${pageNum} 页单页文本块超出安全上限（${out.charCount} > ${budget.maxSingleBlockChars}）`,
-          );
+          console.error('[pdf] 单页文本块超限：', {
+            pageNumber: pageNum,
+            charCount: out.charCount,
+            limit: budget.maxSingleBlockChars,
+          });
+          throw new PdfImportError('CHAPTER_BUDGET_EXCEEDED', '这个 PDF 内容太多，暂时无法导入');
         }
 
         totalChars += out.charCount;
         if (totalChars > budget.maxTotalChars) {
-          throw new PdfImportError(
-            'CHAR_BUDGET_EXCEEDED',
-            `PDF 累计文本超出安全上限（${totalChars} > ${budget.maxTotalChars} 字符）`,
-          );
+          console.error('[pdf] 累计提取字符超限：', {
+            totalChars,
+            limit: budget.maxTotalChars,
+          });
+          throw new PdfImportError('CHAR_BUDGET_EXCEEDED', '这个 PDF 内容太多，暂时无法导入');
         }
 
         if (out.hasBodyText) {
@@ -1015,10 +1038,7 @@ export async function runBatchedPdfImport(
       await flushRawBatch(numPages);
 
       if (metaList.length === 0) {
-        throw new PdfImportError(
-          'NO_READABLE_TEXT',
-          '未提取到可读正文，可能是扫描件或文字编码不受支持',
-        );
+        throw new PdfImportError('NO_READABLE_TEXT', '没有找到可读的文字，可能是扫描版 PDF');
       }
 
       /* ---------------- 阶段 B：事务外分批组装就绪章节 :ready ---------------- */
@@ -1114,10 +1134,11 @@ export async function runBatchedPdfImport(
         if (paragraphs.length === 0) continue;
 
         if (readyStagingBytes > budget.maxStagingBytes) {
-          throw new PdfImportError(
-            'STORAGE_QUOTA_EXCEEDED',
-            `PDF 暂存章节超出上限（最大 ${Math.round(budget.maxStagingBytes / (1024 * 1024))}MB）`,
-          );
+          console.error('[pdf] 暂存数据量超限（:ready）：', {
+            readyStagingBytes,
+            limit: budget.maxStagingBytes,
+          });
+          throw new PdfImportError('STORAGE_QUOTA_EXCEEDED', '存储空间不足，无法导入这个 PDF');
         }
 
         const title = slice.title || `第 ${chIndex + 1} 章`;
@@ -1139,10 +1160,7 @@ export async function runBatchedPdfImport(
       rawCache.clear();
 
       if (chapterMetas.length === 0) {
-        throw new PdfImportError(
-          'NO_READABLE_TEXT',
-          '未提取到可读正文，可能是扫描件或文字编码不受支持',
-        );
+        throw new PdfImportError('NO_READABLE_TEXT', '没有找到可读的文字，可能是扫描版 PDF');
       }
 
       // 组装完成后立即删除 :raw 释放磁盘空间
@@ -1174,7 +1192,12 @@ export async function runBatchedPdfImport(
             est.quota > 0 &&
             est.quota - est.usage < readyStagingBytes * 1.2
           ) {
-            throw new PdfImportError('STORAGE_QUOTA_EXCEEDED', '本地存储空间不足，无法保存 PDF');
+            console.error('[pdf] 存储余量不足：', {
+              quota: est.quota,
+              usage: est.usage,
+              needed: Math.round(readyStagingBytes * 1.2),
+            });
+            throw new PdfImportError('STORAGE_QUOTA_EXCEEDED', '存储空间不足，无法导入这个 PDF');
           }
         } catch (err) {
           if (err instanceof PdfImportError) throw err;

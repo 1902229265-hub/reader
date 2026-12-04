@@ -11,6 +11,7 @@ import {
 import { db } from '../core/db';
 import { deleteBook, importBookFile, listBooks } from '../core/library';
 import { ACCEPT_FILE_TYPES, isSupportedBookFile } from '../core/parsers';
+import { PdfImportError, type PdfImportProgress } from '../core/parsers/pdfImportTypes';
 import type { Book, Progress } from '../core/types';
 import { countSavedVocab } from '../vocab/vocabStore';
 import Dropdown, { type DropdownOption } from '../reader/Dropdown';
@@ -64,6 +65,31 @@ function savePrefs(prefs: ShelfPrefs): void {
   } catch {
     // 忽略隐私模式等存储限制
   }
+}
+
+function formatImportProgress(msg: string, detail?: PdfImportProgress): string {
+  if (!detail) return msg;
+  switch (detail.stage) {
+    case 'loading':
+    case 'sampling':
+      return '正在打开 PDF…';
+    case 'extracting':
+      if (detail.currentPage && detail.totalPages) {
+        return `正在读取 ${detail.currentPage}/${detail.totalPages} 页`;
+      }
+      return '正在读取 PDF…';
+    case 'assembling':
+      return '正在整理章节';
+    case 'publishing':
+    case 'done':
+      return '正在保存';
+    default:
+      return msg;
+  }
+}
+
+function isCancelledImportError(err: unknown): boolean {
+  return err instanceof PdfImportError && err.code === 'CANCELLED';
 }
 
 function getProgressInfo(
@@ -217,6 +243,8 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
   const [openMenuBookId, setOpenMenuBookId] = useState<string | null>(null);
 
   const [importing, setImporting] = useState(false);
+  const [canCancelImport, setCanCancelImport] = useState(false);
+  const [cancellingImport, setCancellingImport] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [dragging, setDragging] = useState(false);
 
@@ -230,6 +258,9 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
   const bookMenuTriggersRef = useRef<Map<string, HTMLButtonElement>>(new Map());
   const dragCounterRef = useRef(0);
   const importingRef = useRef(false);
+  const importAbortRef = useRef<AbortController | null>(null);
+  const activeImportToastRef = useRef<string | null>(null);
+  const busyNoticeTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const themeTransitionIdRef = useRef(0);
 
@@ -353,8 +384,41 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (busyNoticeTimerRef.current !== null) {
+        window.clearTimeout(busyNoticeTimerRef.current);
+      }
+      importAbortRef.current?.abort();
     };
   }, []);
+
+  const cancelCurrentImport = useCallback(() => {
+    const controller = importAbortRef.current;
+    if (!controller || controller.signal.aborted) return;
+    setCancellingImport(true);
+    if (busyNoticeTimerRef.current !== null) {
+      window.clearTimeout(busyNoticeTimerRef.current);
+      busyNoticeTimerRef.current = null;
+    }
+    const cancellingMsg = '正在取消导入…';
+    activeImportToastRef.current = cancellingMsg;
+    showToast(cancellingMsg);
+    controller.abort();
+  }, [showToast]);
+
+  // 导入进行中按 Esc 也可取消（不干扰弹窗或菜单里的 Esc 用途）
+  useEffect(() => {
+    if (!importing || !canCancelImport) return;
+    function handleImportEscape(e: KeyboardEvent) {
+      if (e.key !== 'Escape') return;
+      if (guideOpen || openMenuBookId || moreMenuOpen) return;
+      e.preventDefault();
+      cancelCurrentImport();
+    }
+    document.addEventListener('keydown', handleImportEscape);
+    return () => {
+      document.removeEventListener('keydown', handleImportEscape);
+    };
+  }, [importing, canCancelImport, guideOpen, openMenuBookId, moreMenuOpen, cancelCurrentImport]);
 
   const fetchShelfData = useCallback(async () => {
     const [list, allProgress, totalVocab] = await Promise.all([
@@ -478,7 +542,17 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
       const files = Array.from(fileList);
       if (files.length === 0) return;
       if (importingRef.current) {
-        showToast('正在导入中，请稍候…', 2500);
+        if (busyNoticeTimerRef.current !== null) {
+          window.clearTimeout(busyNoticeTimerRef.current);
+          busyNoticeTimerRef.current = null;
+        }
+        showToast('当前正在导入，请等待完成或先点击取消导入');
+        busyNoticeTimerRef.current = window.setTimeout(() => {
+          busyNoticeTimerRef.current = null;
+          if (importingRef.current && activeImportToastRef.current) {
+            showToast(activeImportToastRef.current);
+          }
+        }, 2200);
         return;
       }
 
@@ -489,27 +563,48 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
         return;
       }
 
+      const controller = new AbortController();
+      importAbortRef.current = controller;
       importingRef.current = true;
       setImporting(true);
+      setCancellingImport(false);
       let okCount = 0;
       let existedCount = 0;
       let updatedCoverCount = 0;
       let lastTitle = '';
       let lastImportNote: string | undefined;
+      let cancelledInBatch = false;
       const errors: string[] = [];
 
       try {
         for (let i = 0; i < supportedFiles.length; i++) {
+          if (controller.signal.aborted) {
+            cancelledInBatch = true;
+            break;
+          }
           const f = supportedFiles[i];
-          showToast(
+          const isPdf = /\.pdf$/i.test(f.name) || f.type === 'application/pdf';
+          setCanCancelImport(isPdf || supportedFiles.length > 1);
+          const prefix = supportedFiles.length > 1 ? `(${i + 1}/${supportedFiles.length}) ` : '';
+          const initialMsg =
             supportedFiles.length > 1
               ? `正在导入 (${i + 1}/${supportedFiles.length})：${f.name}`
-              : `正在解析：${f.name}`,
-          );
+              : isPdf
+                ? '正在打开 PDF…'
+                : `正在解析：${f.name}`;
+          activeImportToastRef.current = initialMsg;
+          showToast(initialMsg);
           try {
-            const prefix = supportedFiles.length > 1 ? `(${i + 1}/${supportedFiles.length}) ` : '';
-            const res = await importBookFile(f, (msg) => {
-              showToast(`${prefix}${msg}`);
+            const res = await importBookFile(f, {
+              signal: controller.signal,
+              onProgress: (msg, detail) => {
+                if (controller.signal.aborted) return;
+                const formatted = `${prefix}${formatImportProgress(msg, detail)}`;
+                activeImportToastRef.current = formatted;
+                if (busyNoticeTimerRef.current === null) {
+                  showToast(formatted);
+                }
+              },
             });
             lastTitle = res.book.title;
             lastImportNote = res.importNote;
@@ -519,14 +614,34 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
             } else {
               okCount++;
             }
+            // 取消与发布完成竞争：若当前文件已发布成功，则保留其实际结果；
+            // 仅当后续还有未开始文件时中断整批并按取消提示汇总。
+            if (controller.signal.aborted && i < supportedFiles.length - 1) {
+              cancelledInBatch = true;
+              break;
+            }
           } catch (err) {
+            if (isCancelledImportError(err)) {
+              cancelledInBatch = true;
+              break;
+            }
             console.error('[import] 文件解析失败：', f.name, err);
             errors.push(`${f.name}：${err instanceof Error ? err.message : String(err)}`);
           }
         }
+        if (busyNoticeTimerRef.current !== null) {
+          window.clearTimeout(busyNoticeTimerRef.current);
+          busyNoticeTimerRef.current = null;
+        }
         await refresh();
 
-        if (supportedFiles.length === 1 && skipped === 0 && errors.length === 0) {
+        if (cancelledInBatch) {
+          if (okCount > 0) {
+            showToast(`已取消，已导入 ${okCount} 本`, 3800);
+          } else {
+            showToast('已取消导入', 3200);
+          }
+        } else if (supportedFiles.length === 1 && skipped === 0 && errors.length === 0) {
           if (okCount === 1) {
             showToast(
               lastImportNote
@@ -552,15 +667,25 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
           }
           if (existedCount > 0) parts.push(`已有 ${existedCount} 本`);
           if (skipped > 0) parts.push(`忽略 ${skipped} 个不支持的文件`);
-          if (errors.length > 0) parts.push(`失败 ${errors.length} 本`);
+          if (errors.length > 0) {
+            parts.push(errors.length === 1 ? `失败 1 本（${errors[0]}）` : `失败 ${errors.length} 本`);
+          }
           showToast(parts.join('，'), 4500);
         }
       } catch (err) {
         console.error('[import] 导入流程异常：', err);
         showToast(`导入失败：${err instanceof Error ? err.message : String(err)}`, 4500);
       } finally {
+        if (busyNoticeTimerRef.current !== null) {
+          window.clearTimeout(busyNoticeTimerRef.current);
+          busyNoticeTimerRef.current = null;
+        }
+        importAbortRef.current = null;
+        activeImportToastRef.current = null;
         importingRef.current = false;
         setImporting(false);
+        setCanCancelImport(false);
+        setCancellingImport(false);
       }
     },
     [refresh, showToast],
@@ -1182,8 +1307,22 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
       )}
 
       {toast && (
-        <div className="bs-toast" role="status" aria-live="polite">
-          {toast}
+        <div
+          className={`bs-toast${importing && canCancelImport ? ' bs-toast-interactive' : ''}`}
+          role="status"
+          aria-live="polite"
+        >
+          <span className="bs-toast-text">{toast}</span>
+          {importing && canCancelImport && (
+            <button
+              type="button"
+              className="bs-toast-cancel"
+              onClick={cancelCurrentImport}
+              disabled={cancellingImport}
+            >
+              取消导入
+            </button>
+          )}
         </div>
       )}
 

@@ -765,3 +765,294 @@ test('矩阵7：超体积在 arrayBuffer() 前拦截；2000 页合成文档分�
     assert.equal(chapters[199].title, '第 1991–2000 页');
   }
 });
+
+/* ------------------------------------------------------------------ */
+/* 8. 加固回归：settings 用户配置隔离 + 异常前缀清单防误删 + 友好文案   */
+/* ------------------------------------------------------------------ */
+
+test('加固回归：settings 预置 API Key / Base URL / 词表缓存，经取消、失败与崩溃恢复一条不少且内容不变', async () => {
+  const store = new InMemoryImportStore();
+  const locks = createInMemoryLockAdapter();
+
+  const expectedApiKey = 'sk-test-user-deepseek-key-12345';
+  const expectedBaseUrl = 'https://api.deepseek.com/v1';
+  const expectedWordlistCache = { version: 2, words: ['apple', 'banana'], updatedAt: 1700000000000 };
+
+  store.settings.set('deepseekApiKey', expectedApiKey);
+  store.settings.set('deepseekBaseUrl', expectedBaseUrl);
+  store.settings.set('wordlistCache', expectedWordlistCache);
+
+  const assertUserSettingsIntact = (phase: string) => {
+    assert.equal(store.settings.get('deepseekApiKey'), expectedApiKey, `${phase}：deepseekApiKey 被改动`);
+    assert.equal(store.settings.get('deepseekBaseUrl'), expectedBaseUrl, `${phase}：deepseekBaseUrl 被改动`);
+    assert.deepEqual(
+      store.settings.get('wordlistCache'),
+      expectedWordlistCache,
+      `${phase}：wordlistCache 被改动`,
+    );
+  };
+
+  // (1) 导入中用户取消
+  {
+    const ac = new AbortController();
+    let calls = 0;
+    await assert.rejects(
+      () =>
+        runBatchedPdfImport({
+          bookId: 'settings-guard-cancel',
+          source: createSyntheticSource({
+            numPages: 15,
+            onExtractPage: () => {
+              calls++;
+              if (calls === 18) ac.abort();
+            },
+          }),
+          signal: ac.signal,
+          dbAdapter: store.toDbAdapter(),
+          lockAdapter: locks,
+          budget: { maxPagesPerBatch: 5 },
+        }),
+      (err: unknown) =>
+        err instanceof PdfImportError && err.code === 'CANCELLED' && err.message === '已取消导入',
+    );
+    assert.equal(store.stagingChapterCount(), 0);
+    assert.equal(store.manifestCount(), 0);
+    assertUserSettingsIntact('取消后');
+  }
+
+  // (2) 导入失败（模拟存储空间不足）
+  {
+    store.hooks.onPutStaging = () => {
+      const err = new Error('QuotaExceededError');
+      err.name = 'QuotaExceededError';
+      throw err;
+    };
+    await assert.rejects(
+      () =>
+        runBatchedPdfImport({
+          bookId: 'settings-guard-fail',
+          source: createSyntheticSource({ numPages: 5 }),
+          dbAdapter: store.toDbAdapter(),
+          lockAdapter: locks,
+        }),
+      (err: unknown) =>
+        err instanceof PdfImportError &&
+        err.code === 'STORAGE_QUOTA_EXCEEDED' &&
+        err.message === '存储空间不足，无法导入这个 PDF',
+    );
+    store.hooks.onPutStaging = undefined;
+    assert.equal(store.stagingChapterCount(), 0);
+    assert.equal(store.manifestCount(), 0);
+    assertUserSettingsIntact('失败后');
+  }
+
+  // (3) 模拟崩溃遗留暂存 + recoverStalePdfImports()
+  {
+    const runId = 'crashed-settings-guard';
+    const stagePrefix = `${PDF_STAGE_PREFIX}${runId}`;
+    const rawBookId = `${stagePrefix}:raw`;
+    const readyBookId = `${stagePrefix}:ready`;
+    const manifest: PdfImportManifest = {
+      runId,
+      bookId: 'settings-guard-crashed',
+      stagePrefix,
+      rawBookId,
+      readyBookId,
+      status: 'assembling_ready',
+      totalPages: 20,
+      processedPages: 10,
+      rawBatchCount: 1,
+      readyChapterCount: 1,
+      createdAt: Date.now() - 120_000,
+      updatedAt: Date.now() - 120_000,
+    };
+    store.settings.set(`${PDF_IMPORT_MANIFEST_PREFIX}${runId}`, manifest);
+    store.chapters.set(`${rawBookId}:b0`, {
+      id: `${rawBookId}:b0`,
+      bookId: rawBookId,
+      index: 0,
+      title: 'raw-0',
+      paragraphs: [],
+    });
+    store.chapters.set(`${readyBookId}:c0`, {
+      id: `${readyBookId}:c0`,
+      bookId: readyBookId,
+      index: 0,
+      title: 'ready-0',
+      paragraphs: [],
+    });
+
+    const rec = await recoverStalePdfImports({ dbAdapter: store.toDbAdapter(), lockAdapter: locks });
+    assert.equal(rec.cleaned, 1);
+    assert.equal(store.stagingChapterCount(), 0);
+    assert.equal(store.manifestCount(), 0);
+    assertUserSettingsIntact('崩溃恢复后');
+  }
+});
+
+test('加固回归：recoverStalePdfImports 遇到 rawBookId 或 readyBookId 非 __pdf_stage__: 前缀时必须跳过绝不误删', async () => {
+  const store = new InMemoryImportStore();
+  const locks = createInMemoryLockAdapter();
+
+  // 预置一本真实已发布书籍，确保异常清单无法诱导删除它的章节
+  store.books.set('real-book-guard', {
+    id: 'real-book-guard',
+    title: 'Real Book Guard',
+    format: 'pdf',
+    chapters: [{ id: 'real-book-guard:c0', index: 0, title: 'Ch 1' }],
+    addedAt: 1,
+  });
+  store.chapters.set('real-book-guard:c0', {
+    id: 'real-book-guard:c0',
+    bookId: 'real-book-guard',
+    index: 0,
+    title: 'Ch 1',
+    paragraphs: [{ id: 'real-book-guard:c0:0', html: '<p>Safe</p>', text: 'Safe', hash: cyrb53('Safe') }],
+  });
+
+  // 构造两条异常清单：一条 rawBookId 非法，一条 readyBookId 非法
+  const badRawManifest: PdfImportManifest = {
+    runId: 'bad-raw',
+    bookId: 'real-book-guard',
+    stagePrefix: `${PDF_STAGE_PREFIX}bad-raw`,
+    rawBookId: 'real-book-guard',
+    readyBookId: `${PDF_STAGE_PREFIX}bad-raw:ready`,
+    status: 'staging_raw',
+    totalPages: 10,
+    processedPages: 5,
+    rawBatchCount: 1,
+    readyChapterCount: 0,
+    createdAt: Date.now() - 60_000,
+    updatedAt: Date.now() - 60_000,
+  };
+  const badReadyManifest: PdfImportManifest = {
+    runId: 'bad-ready',
+    bookId: 'real-book-guard',
+    stagePrefix: `${PDF_STAGE_PREFIX}bad-ready`,
+    rawBookId: `${PDF_STAGE_PREFIX}bad-ready:raw`,
+    readyBookId: 'real-book-guard',
+    status: 'assembling_ready',
+    totalPages: 10,
+    processedPages: 10,
+    rawBatchCount: 0,
+    readyChapterCount: 1,
+    createdAt: Date.now() - 60_000,
+    updatedAt: Date.now() - 60_000,
+  };
+
+  store.settings.set(`${PDF_IMPORT_MANIFEST_PREFIX}bad-raw`, badRawManifest);
+  store.settings.set(`${PDF_IMPORT_MANIFEST_PREFIX}bad-ready`, badReadyManifest);
+
+  const rec = await recoverStalePdfImports({ dbAdapter: store.toDbAdapter(), lockAdapter: locks });
+  assert.equal(rec.scanned, 2);
+  assert.equal(rec.cleaned, 0);
+  // 真实书籍章节与清单均未被删除
+  assert.equal(store.chaptersByBookId('real-book-guard').length, 1);
+  assert.equal(store.settings.has(`${PDF_IMPORT_MANIFEST_PREFIX}bad-raw`), true);
+  assert.equal(store.settings.has(`${PDF_IMPORT_MANIFEST_PREFIX}bad-ready`), true);
+});
+
+test('加固回归：面向用户的 PDF 错误提示采用通俗中文，不含技术术语', async () => {
+  const forbiddenTerms = ['字符', '暂存', '预算'];
+  const assertFriendly = (msg: string) => {
+    for (const term of forbiddenTerms) {
+      assert.ok(!msg.includes(term), `用户提示不应包含术语 "${term}"，实际为：${msg}`);
+    }
+  };
+
+  // 文件过大
+  const hugeFakeFile = {
+    name: 'huge.pdf',
+    type: 'application/pdf',
+    size: 160 * 1024 * 1024,
+    arrayBuffer: async () => new ArrayBuffer(0),
+  } as unknown as File;
+  await assert.rejects(
+    () => parseBookFile(hugeFakeFile),
+    (err: unknown) => {
+      assert.ok(err instanceof PdfImportError);
+      assert.equal(err.code, 'FILE_TOO_LARGE');
+      assert.equal(err.message, '这个 PDF 文件太大，暂时无法导入');
+      assertFriendly(err.message);
+      return true;
+    },
+  );
+
+  // 无可读正文
+  {
+    const store = new InMemoryImportStore();
+    const locks = createInMemoryLockAdapter();
+    await assert.rejects(
+      () =>
+        runBatchedPdfImport({
+          bookId: 'msg-empty',
+          source: createSyntheticSource({ numPages: 2, pageText: () => '' }),
+          dbAdapter: store.toDbAdapter(),
+          lockAdapter: locks,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof PdfImportError);
+        assert.equal(err.code, 'NO_READABLE_TEXT');
+        assert.equal(err.message, '没有找到可读的文字，可能是扫描版 PDF');
+        assertFriendly(err.message);
+        return true;
+      },
+    );
+  }
+
+  // 文本超限（无锁降级路径）
+  {
+    const store = new InMemoryImportStore();
+    const unsupportedLocks: PdfLockAdapter = {
+      supported: false,
+      async request(_n, _o, cb) {
+        return cb(false);
+      },
+    };
+    await assert.rejects(
+      () =>
+        runBatchedPdfImport({
+          bookId: 'msg-overflow',
+          source: createSyntheticSource({ numPages: 3, pageText: () => 'A'.repeat(500) }),
+          dbAdapter: store.toDbAdapter(),
+          lockAdapter: unsupportedLocks,
+          budget: { maxSinglePassFallbackChars: 800 },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof PdfImportError);
+        assert.equal(err.code, 'CHAR_BUDGET_EXCEEDED');
+        assert.equal(err.message, '这个 PDF 内容太多，暂时无法导入');
+        assertFriendly(err.message);
+        return true;
+      },
+    );
+  }
+
+  // 超时
+  {
+    const store = new InMemoryImportStore();
+    const locks = createInMemoryLockAdapter();
+    await assert.rejects(
+      () =>
+        runBatchedPdfImport({
+          bookId: 'msg-timeout',
+          source: createSyntheticSource({
+            numPages: 5,
+            onExtractPage: async () => {
+              await new Promise((r) => setTimeout(r, 15));
+            },
+          }),
+          dbAdapter: store.toDbAdapter(),
+          lockAdapter: locks,
+          budget: { maxTotalTimeoutMs: 10 },
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof PdfImportError);
+        assert.equal(err.code, 'TIMEOUT');
+        assert.equal(err.message, '这个 PDF 处理时间太长，已停止');
+        assertFriendly(err.message);
+        return true;
+      },
+    );
+  }
+});
