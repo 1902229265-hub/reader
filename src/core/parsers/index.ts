@@ -3,11 +3,17 @@ import type { BookFormat } from '../types';
 import { parseEpub } from './epub';
 import { parseFb2 } from './fb2';
 import { parsePdf } from './pdf';
+import {
+  DEFAULT_PDF_IMPORT_BUDGET,
+  PdfImportError,
+  type ImportProgressCallback,
+} from './pdfImportTypes';
 import { parseRtf } from './rtf';
 import { parseTxt } from './txt';
 import type { ParsedBook } from './types';
 
 export type { ParsedBook } from './types';
+export type { ImportProgressCallback, PdfImportProgress } from './pdfImportTypes';
 
 const MB = 1024 * 1024;
 
@@ -238,20 +244,56 @@ export async function detectBookFormat(
   return 'txt';
 }
 
+export function assertFileSizeBeforeRead(file: File): void {
+  const ext = getFileExtension(file.name);
+  const isPdf = ext === 'pdf' || (file.type ?? '').toLowerCase() === 'application/pdf';
+  if (isPdf && file.size > DEFAULT_PDF_IMPORT_BUDGET.maxFileBytes) {
+    const limitMb = Math.round(DEFAULT_PDF_IMPORT_BUDGET.maxFileBytes / MB);
+    throw new PdfImportError('FILE_TOO_LARGE', `文件过大，PDF 格式最大支持 ${limitMb}MB`);
+  }
+  const maxAny = Math.max(...Object.values(FORMAT_MAX_BYTES));
+  if (file.size > maxAny) {
+    const limitMb = Math.round(maxAny / MB);
+    throw new PdfImportError('FILE_TOO_LARGE', `文件过大，最大支持 ${limitMb}MB`);
+  }
+}
+
 function assertFileSize(format: BookFormat, byteLength: number): void {
   const limit = FORMAT_MAX_BYTES[format];
   if (byteLength > limit) {
     const limitMb = Math.round(limit / MB);
+    if (format === 'pdf') {
+      throw new PdfImportError('FILE_TOO_LARGE', `文件过大，PDF 格式最大支持 ${limitMb}MB`);
+    }
     throw new Error(`文件过大，${format.toUpperCase()} 格式最大支持 ${limitMb}MB`);
   }
 }
 
-/** 统一解析入口：按真实文件内容分发，并校验体积上限 */
+export interface ParseBookOptions {
+  signal?: AbortSignal;
+  onProgress?: ImportProgressCallback;
+}
+
+/** 统一解析入口：先校验体积再读字节，按真实文件内容分发 */
 export async function parseBookFile(
   file: File,
-  onProgress?: (message: string) => void,
+  onProgressOrOptions?: ImportProgressCallback | ParseBookOptions,
 ): Promise<ParsedBook> {
+  const opts: ParseBookOptions =
+    typeof onProgressOrOptions === 'function'
+      ? { onProgress: onProgressOrOptions }
+      : (onProgressOrOptions ?? {});
+
+  // 在调用 file.arrayBuffer() 之前先拦截超体积文件
+  assertFileSizeBeforeRead(file);
+  if (opts.signal?.aborted) {
+    throw new PdfImportError('CANCELLED', '已取消导入');
+  }
+
   const buffer = await file.arrayBuffer();
+  if (opts.signal?.aborted) {
+    throw new PdfImportError('CANCELLED', '已取消导入');
+  }
   if (buffer.byteLength === 0) {
     throw new Error('文件内容为空，无法导入');
   }
@@ -269,7 +311,7 @@ export async function parseBookFile(
     case 'rtf':
       return parseRtf(file, buffer);
     case 'pdf':
-      return parsePdf(file, buffer, { onProgress });
+      return parsePdf(file, buffer, { signal: opts.signal, onProgress: opts.onProgress });
     case 'mobi':
       throw new Error('暂不支持该格式');
   }

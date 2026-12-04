@@ -1,24 +1,28 @@
-import type { Book, Chapter, ChapterMeta, Paragraph } from '../types';
-import { cyrb53, escapeHtml, norm, sha256Hex, stripBookExtension } from './common';
+import type { Book } from '../types';
+import { norm, sha256Hex, stripBookExtension } from './common';
+import { PdfChapterAssembler } from './pdfChapterAssembler';
+import {
+  DEFAULT_PDF_IMPORT_BUDGET,
+  PdfImportError,
+  type ImportProgressCallback,
+  type PdfImportBudget,
+  type PdfOutlineAnchor,
+} from './pdfImportTypes';
 import {
   DEFAULT_PDF_LAYOUT_CONFIG,
-  analyzePdfPages,
+  extractHeaderFooterTemplates,
+  selectHeaderFooterSamplePages,
   type PdfLayoutConfig,
   type PdfPageData,
-  type PdfParagraphEntry,
   type PdfTextItem,
 } from './pdfLayout';
-import { isChapterHeading } from './textToBook';
 import type { ParsedBook } from './types';
 
-export const MAX_PDF_PAGES = 1500;
-const SCAN_SAMPLE_RATIOS = [0.1, 0.3, 0.5, 0.7, 0.9] as const;
 const NO_READABLE_TEXT_ERROR = '未提取到可读正文，可能是扫描件或文字编码不受支持';
 const YIELD_INTERVAL_MS = 50;
 const PDF_LOAD_TIMEOUT_MS = 30_000;
 const COVER_TARGET_WIDTH = 300;
 const COVER_JPEG_QUALITY = 0.82;
-const FALLBACK_PAGES_PER_CHAPTER = 10;
 
 interface PdfJsTextItemLike {
   str?: string;
@@ -37,6 +41,7 @@ interface PdfJsOutlineItemLike {
 interface PdfJsPageLike {
   getViewport(params: { scale: number }): { width: number; height: number };
   getTextContent(): Promise<{ items: PdfJsTextItemLike[] }>;
+  streamTextContent?: () => ReadableStream<{ items: PdfJsTextItemLike[] }>;
   render(params: {
     canvasContext: CanvasRenderingContext2D;
     viewport: { width: number; height: number };
@@ -54,9 +59,37 @@ interface PdfJsDocLike {
   destroy(): Promise<void>;
 }
 
+interface PdfJsLoadingTaskLike {
+  promise: Promise<PdfJsDocLike>;
+  destroy?: () => Promise<void>;
+}
+
 interface PdfJsModuleLike {
   GlobalWorkerOptions: { workerSrc: string };
-  getDocument(params: Record<string, unknown>): { promise: Promise<PdfJsDocLike> };
+  getDocument(params: Record<string, unknown>): PdfJsLoadingTaskLike;
+}
+
+export interface PdfExtractPageOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  maxItemsPerPage?: number;
+  maxCharsPerPage?: number;
+  renderCover?: boolean;
+}
+
+export interface PdfExtractedPage {
+  pageData: PdfPageData;
+  cover?: string;
+}
+
+/** 抽象 PDF 页流数据源（真实 PDF.js 驱动与测试合成页流共用此契约） */
+export interface PdfPageSource {
+  readonly numPages: number;
+  readonly title: string;
+  readonly author?: string;
+  readonly outline: readonly PdfOutlineAnchor[];
+  extractPage(pageNumber: number, options?: PdfExtractPageOptions): Promise<PdfExtractedPage>;
+  destroy(): Promise<void>;
 }
 
 let pdfJsPromise: Promise<PdfJsModuleLike> | null = null;
@@ -95,6 +128,12 @@ function getBaseUrl(): string {
   return raw.endsWith('/') ? raw : `${raw}/`;
 }
 
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new PdfImportError('CANCELLED', '已取消 PDF 导入');
+  }
+}
+
 function sanitizeMetaString(raw: unknown, maxLen: number): string | undefined {
   if (typeof raw !== 'string') return undefined;
   let stripped = '';
@@ -104,66 +143,26 @@ function sanitizeMetaString(raw: unknown, maxLen: number): string | undefined {
   }
   const cleaned = norm(stripped);
   if (!cleaned) return undefined;
-  // 过滤大面积乱码
   const repCount = (cleaned.match(/\uFFFD/g) ?? []).length;
   if (repCount / cleaned.length > 0.2) return undefined;
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen).trimEnd()}…` : cleaned;
 }
 
-/** 确定性独立页码标记判定（不误判合法短正文） */
-function isStandalonePageMarker(text: string): boolean {
-  const s = text.trim();
-  if (!s || s.length > 24) return false;
-  if (/^[-—–·|\s]*\d{1,5}[-—–·|\s]*$/.test(s)) return true;
-  if (/^[-—–·|\s]*\d{1,5}\s*[/／]\s*\d{1,5}[-—–·|\s]*$/.test(s)) return true;
-  if (/^[-—–·|\s]*[ivxlcdm]{1,7}[-—–·|\s]*$/i.test(s)) return true;
-  if (/^(?:page|p\.)\s*\d{1,5}(?:\s*(?:of|\/)\s*\d{1,5})?$/i.test(s)) return true;
-  if (/^第\s*\d{1,5}\s*页(?:\s*[/／]\s*共?\s*\d{1,5}\s*页?)?$/.test(s)) return true;
-  return false;
-}
-
-/** 判断单页提取项中是否存在除独立页码外的可读正文（不设固定字符数门槛） */
-function hasReadableBodyItems(items: readonly PdfJsTextItemLike[]): boolean {
-  const tokens: string[] = [];
-  for (const it of items) {
-    if (typeof it.str !== 'string') continue;
-    const s = it.str.trim();
-    if (s) tokens.push(s);
-  }
-  if (tokens.length === 0) return false;
-  const joined = tokens.join(' ').trim();
-  if (!joined || isStandalonePageMarker(joined)) return false;
-  return tokens.some((t) => !isStandalonePageMarker(t));
-}
-
-function getScanSamplePageNumbers(numPages: number): number[] {
-  if (numPages <= 5) {
-    return Array.from({ length: numPages }, (_, i) => i + 1);
-  }
-  const set = new Set<number>();
-  for (const ratio of SCAN_SAMPLE_RATIOS) {
-    const p = Math.min(numPages, Math.max(1, Math.round(numPages * ratio)));
-    set.add(p);
-  }
-  return Array.from(set).sort((a, b) => a - b);
-}
-
-function extractItemsFromTextContent(items: readonly PdfJsTextItemLike[]): PdfTextItem[] {
-  const out: PdfTextItem[] = [];
-  for (const it of items) {
-    if (typeof it.str !== 'string' || !it.str) continue;
-    const tr = Array.isArray(it.transform) && it.transform.length >= 6 ? it.transform : [12, 0, 0, 12, 0, 0];
-    const fontSize = Math.hypot(tr[0], tr[1]) || Math.abs(tr[3]) || it.height || 12;
-    out.push({
-      str: it.str,
-      x: tr[4] ?? 0,
-      y: tr[5] ?? 0,
-      width: typeof it.width === 'number' && it.width >= 0 ? it.width : 0,
-      height: fontSize,
-      hasEOL: Boolean(it.hasEOL),
-    });
-  }
-  return out;
+function convertTextItem(it: PdfJsTextItemLike): PdfTextItem | null {
+  if (typeof it.str !== 'string' || !it.str) return null;
+  const tr =
+    Array.isArray(it.transform) && it.transform.length >= 6
+      ? it.transform
+      : [12, 0, 0, 12, 0, 0];
+  const fontSize = Math.hypot(tr[0], tr[1]) || Math.abs(tr[3]) || it.height || 12;
+  return {
+    str: it.str,
+    x: tr[4] ?? 0,
+    y: tr[5] ?? 0,
+    width: typeof it.width === 'number' && it.width >= 0 ? it.width : 0,
+    height: fontSize,
+    hasEOL: Boolean(it.hasEOL),
+  };
 }
 
 /** 渲染第 1 页为宽约 300px 的 JPEG 缩略图；任何失败均吞掉并回退占位封面 */
@@ -181,7 +180,6 @@ async function renderFirstPageCover(page: PdfJsPageLike): Promise<string | undef
     const ctx = canvas.getContext('2d');
     if (!ctx) return undefined;
 
-    // 填充白底，避免透明页面转 JPEG 后背景发黑
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -194,11 +192,6 @@ async function renderFirstPageCover(page: PdfJsPageLike): Promise<string | undef
   }
 }
 
-interface OutlineEntry {
-  title: string;
-  startPage: number; // 1-based
-}
-
 async function resolveOutlinePage(
   pdf: PdfJsDocLike,
   dest: string | unknown[] | null | undefined,
@@ -208,9 +201,7 @@ async function resolveOutlinePage(
     const resolved = typeof dest === 'string' ? await pdf.getDestination(dest) : dest;
     if (!Array.isArray(resolved) || resolved.length === 0) return null;
     const ref = resolved[0];
-    if (typeof ref === 'number') {
-      return ref + 1;
-    }
+    if (typeof ref === 'number') return ref + 1;
     if (ref && typeof ref === 'object') {
       const idx = await pdf.getPageIndex(ref);
       return idx + 1;
@@ -221,7 +212,10 @@ async function resolveOutlinePage(
   }
 }
 
-async function extractOutlineEntries(pdf: PdfJsDocLike): Promise<OutlineEntry[]> {
+async function extractOutlineEntries(
+  pdf: PdfJsDocLike,
+  signal?: AbortSignal,
+): Promise<PdfOutlineAnchor[]> {
   let rawOutline: PdfJsOutlineItemLike[] | null = null;
   try {
     rawOutline = await pdf.getOutline();
@@ -230,7 +224,7 @@ async function extractOutlineEntries(pdf: PdfJsDocLike): Promise<OutlineEntry[]>
   }
   if (!rawOutline || rawOutline.length === 0) return [];
 
-  const dedupeAndSort = (list: OutlineEntry[]): OutlineEntry[] => {
+  const dedupeAndSort = (list: PdfOutlineAnchor[]): PdfOutlineAnchor[] => {
     const byPage = new Map<number, string>();
     for (const item of list) {
       if (item.startPage < 1 || item.startPage > pdf.numPages) continue;
@@ -243,10 +237,11 @@ async function extractOutlineEntries(pdf: PdfJsDocLike): Promise<OutlineEntry[]>
       .map(([startPage, title]) => ({ startPage, title }));
   };
 
-  const level0: OutlineEntry[] = [];
-  const level0And1: OutlineEntry[] = [];
+  const level0: PdfOutlineAnchor[] = [];
+  const level0And1: PdfOutlineAnchor[] = [];
 
   for (const item of rawOutline) {
+    throwIfAborted(signal);
     const title = norm(item.title);
     const page = await resolveOutlinePage(pdf, item.dest);
     if (title && page !== null) {
@@ -255,6 +250,7 @@ async function extractOutlineEntries(pdf: PdfJsDocLike): Promise<OutlineEntry[]>
     }
     if (Array.isArray(item.items)) {
       for (const child of item.items) {
+        throwIfAborted(signal);
         const cTitle = norm(child.title);
         const cPage = await resolveOutlinePage(pdf, child.dest);
         if (cTitle && cPage !== null) {
@@ -274,86 +270,254 @@ async function extractOutlineEntries(pdf: PdfJsDocLike): Promise<OutlineEntry[]>
   return [];
 }
 
-interface RawPdfChapter {
-  title: string;
-  paragraphs: string[];
+/** 用 streamTextContent() 分块提取单页文字，实时检查单页预算、超时与取消信号 */
+async function readPageTextItemsStreaming(
+  page: PdfJsPageLike,
+  pageNumber: number,
+  options: {
+    signal?: AbortSignal;
+    timeoutMs: number;
+    maxItemsPerPage: number;
+    maxCharsPerPage: number;
+  },
+): Promise<PdfTextItem[]> {
+  const { signal, timeoutMs, maxItemsPerPage, maxCharsPerPage } = options;
+  const deadline = performance.now() + timeoutMs;
+  const out: PdfTextItem[] = [];
+  let charCount = 0;
+
+  const checkGuards = () => {
+    throwIfAborted(signal);
+    if (performance.now() > deadline) {
+      throw new PdfImportError('TIMEOUT', `第 ${pageNumber} 页解析超时（>${timeoutMs}ms）`, {
+        pageNumber,
+        timeoutMs,
+      });
+    }
+  };
+
+  const pushItems = (rawItems: readonly PdfJsTextItemLike[]) => {
+    for (const raw of rawItems) {
+      const converted = convertTextItem(raw);
+      if (!converted) continue;
+      out.push(converted);
+      charCount += converted.str.length;
+      if (out.length > maxItemsPerPage) {
+        throw new PdfImportError(
+          'PAGE_TOO_COMPLEX',
+          `第 ${pageNumber} 页版面过于复杂（文本项超出上限 ${maxItemsPerPage}）`,
+          { pageNumber, itemCount: out.length, limit: maxItemsPerPage },
+        );
+      }
+      if (charCount > maxCharsPerPage) {
+        throw new PdfImportError(
+          'PAGE_TOO_COMPLEX',
+          `第 ${pageNumber} 页字符数过多（超出单页上限 ${maxCharsPerPage}）`,
+          { pageNumber, charCount, limit: maxCharsPerPage },
+        );
+      }
+    }
+  };
+
+  if (typeof page.streamTextContent === 'function') {
+    const stream = page.streamTextContent();
+    const reader = stream.getReader();
+    try {
+      while (true) {
+        checkGuards();
+        const remaining = Math.max(1, deadline - performance.now());
+        let timerId: ReturnType<typeof setTimeout> | undefined;
+        const readRes = await Promise.race([
+          reader.read(),
+          new Promise<never>((_, reject) => {
+            timerId = setTimeout(() => {
+              reject(
+                new PdfImportError('TIMEOUT', `第 ${pageNumber} 页解析超时（>${timeoutMs}ms）`, {
+                  pageNumber,
+                  timeoutMs,
+                }),
+              );
+            }, remaining);
+          }),
+        ]).finally(() => {
+          if (timerId !== undefined) clearTimeout(timerId);
+        });
+
+        if (readRes.done) break;
+        if (readRes.value && Array.isArray(readRes.value.items)) {
+          pushItems(readRes.value.items);
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {
+        // 忽略取消流异常
+      });
+    }
+    return out;
+  }
+
+  // 兜底：若运行环境或模拟对象无 streamTextContent，则退回 getTextContent
+  checkGuards();
+  const remaining = Math.max(1, deadline - performance.now());
+  let timerId: ReturnType<typeof setTimeout> | undefined;
+  const tc = await Promise.race([
+    page.getTextContent(),
+    new Promise<never>((_, reject) => {
+      timerId = setTimeout(() => {
+        reject(
+          new PdfImportError('TIMEOUT', `第 ${pageNumber} 页解析超时（>${timeoutMs}ms）`, {
+            pageNumber,
+            timeoutMs,
+          }),
+        );
+      }, remaining);
+    }),
+  ]).finally(() => {
+    if (timerId !== undefined) clearTimeout(timerId);
+  });
+  pushItems(tc.items);
+  return out;
 }
 
-function buildChaptersFromEntries(
-  entries: readonly PdfParagraphEntry[],
-  outline: readonly OutlineEntry[],
-  numPages: number,
-  bookTitle: string,
-): RawPdfChapter[] {
-  if (entries.length === 0) return [];
+/**
+ * 打开 PDF.js 文档并返回可增量提取页流的 PdfPageSource。
+ * 调用方必须在 finally 中调用 source.destroy() 释放文档与加载任务。
+ */
+export async function openPdfJsSource(
+  buffer: ArrayBuffer,
+  fileName: string,
+  options?: { signal?: AbortSignal; loadTimeoutMs?: number },
+): Promise<PdfPageSource> {
+  const signal = options?.signal;
+  throwIfAborted(signal);
 
-  // 1. 优先使用 PDF 书签目录
-  if (outline.length >= 2) {
-    const chapters: RawPdfChapter[] = [];
-    const firstStart = outline[0].startPage;
-    const preParas = entries.filter((e) => e.pageNumber < firstStart).map((e) => e.text);
-    if (preParas.length > 0) {
-      chapters.push({ title: bookTitle || '前言', paragraphs: preParas });
-    }
+  const pdfjs = await loadPdfJs();
+  throwIfAborted(signal);
 
-    for (let i = 0; i < outline.length; i++) {
-      const start = outline[i].startPage;
-      const end = i + 1 < outline.length ? outline[i + 1].startPage : numPages + 1;
-      const paras = entries
-        .filter((e) => e.pageNumber >= start && e.pageNumber < end)
-        .map((e) => e.text);
-      if (paras.length > 0) {
-        chapters.push({ title: outline[i].title, paragraphs: paras });
-      }
-    }
+  const base = getBaseUrl();
+  const timeoutMs = options?.loadTimeoutMs ?? PDF_LOAD_TIMEOUT_MS;
+  let loadingTask: PdfJsLoadingTaskLike | null = null;
+  let pdf: PdfJsDocLike | null = null;
+  let loadTimeoutId: ReturnType<typeof setTimeout> | undefined;
 
-    if (chapters.length > 0) return chapters;
-  }
-
-  // 2. 其次用公共模块的章节标题识别
-  const byHeading: RawPdfChapter[] = [];
-  let current: RawPdfChapter = { title: '', paragraphs: [] };
-  let headingCount = 0;
-
-  for (const entry of entries) {
-    if (isChapterHeading(entry.text)) {
-      headingCount++;
-      if (current.paragraphs.length > 0) {
-        byHeading.push(current);
-      }
-      current = { title: entry.text, paragraphs: [] };
-    } else {
-      current.paragraphs.push(entry.text);
-    }
-  }
-  if (current.paragraphs.length > 0) {
-    byHeading.push(current);
-  }
-
-  if (headingCount >= 2 && byHeading.length >= 2) {
-    return byHeading.map((c, idx) => ({
-      title: c.title || `第 ${idx + 1} 章`,
-      paragraphs: c.paragraphs,
-    }));
-  }
-
-  // 3. 兜底：按每 10 页一章，标题「第 N–M 页」
-  const buckets = new Map<number, string[]>();
-  for (const entry of entries) {
-    const bucketIdx = Math.floor((entry.pageNumber - 1) / FALLBACK_PAGES_PER_CHAPTER);
-    const list = buckets.get(bucketIdx);
-    if (list) list.push(entry.text);
-    else buckets.set(bucketIdx, [entry.text]);
-  }
-
-  return Array.from(buckets.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([bucketIdx, paragraphs]) => {
-      const startPage = bucketIdx * FALLBACK_PAGES_PER_CHAPTER + 1;
-      const endPage = Math.min(numPages, startPage + FALLBACK_PAGES_PER_CHAPTER - 1);
-      const title = startPage === endPage ? `第 ${startPage} 页` : `第 ${startPage}–${endPage} 页`;
-      return { title, paragraphs };
+  try {
+    loadingTask = pdfjs.getDocument({
+      data: new Uint8Array(buffer),
+      isEvalSupported: false,
+      useSystemFonts: false,
+      cMapUrl: `${base}pdfjs/cmaps/`,
+      cMapPacked: true,
+      standardFontDataUrl: `${base}pdfjs/standard_fonts/`,
     });
+
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      loadTimeoutId = setTimeout(() => {
+        reject(new PdfImportError('TIMEOUT', 'PDF 解析超时，请检查文件或刷新页面后重试'));
+      }, timeoutMs);
+    });
+
+    const abortPromise = signal
+      ? new Promise<never>((_, reject) => {
+          if (signal.aborted) {
+            reject(new PdfImportError('CANCELLED', '已取消 PDF 导入'));
+            return;
+          }
+          signal.addEventListener(
+            'abort',
+            () => reject(new PdfImportError('CANCELLED', '已取消 PDF 导入')),
+            { once: true },
+          );
+        })
+      : null;
+
+    const racers: Promise<PdfJsDocLike>[] = [loadingTask.promise, timeoutPromise];
+    if (abortPromise) racers.push(abortPromise);
+
+    pdf = await Promise.race(racers);
+  } catch (err) {
+    if (loadingTask?.destroy) {
+      await loadingTask.destroy().catch(() => {});
+    }
+    if (err instanceof PdfImportError) throw err;
+    console.error('[pdf] getDocument 失败：', err);
+    const name = err && typeof err === 'object' && 'name' in err ? String(err.name) : '';
+    if (name === 'PasswordException') {
+      throw new Error('该 PDF 有密码，暂不支持');
+    }
+    throw new Error('PDF 文件损坏或无法解析');
+  } finally {
+    if (loadTimeoutId !== undefined) clearTimeout(loadTimeoutId);
+  }
+
+  const cleanupAll = async () => {
+    if (pdf) {
+      await pdf.destroy().catch(() => {});
+      pdf = null;
+    }
+    if (loadingTask?.destroy) {
+      await loadingTask.destroy().catch(() => {});
+      loadingTask = null;
+    }
+  };
+
+  try {
+    const doc = pdf;
+    if (!doc || doc.numPages <= 0) {
+      throw new Error('PDF 文件损坏或无法解析');
+    }
+
+    throwIfAborted(signal);
+    let metaTitle: string | undefined;
+    let metaAuthor: string | undefined;
+    try {
+      const meta = await doc.getMetadata();
+      metaTitle = sanitizeMetaString(meta.info?.Title, 120);
+      metaAuthor = sanitizeMetaString(meta.info?.Author, 80);
+    } catch {
+      // 忽略损坏的元数据字典
+    }
+    const title = metaTitle || stripBookExtension(fileName) || '未命名 PDF';
+    const outline = await extractOutlineEntries(doc, signal);
+
+    return {
+      numPages: doc.numPages,
+      title,
+      author: metaAuthor,
+      outline,
+      async extractPage(pageNumber: number, opts?: PdfExtractPageOptions): Promise<PdfExtractedPage> {
+        throwIfAborted(opts?.signal);
+        const page = await doc.getPage(pageNumber);
+        try {
+          const viewport = page.getViewport({ scale: 1 });
+          const items = await readPageTextItemsStreaming(page, pageNumber, {
+            signal: opts?.signal,
+            timeoutMs: opts?.timeoutMs ?? DEFAULT_PDF_IMPORT_BUDGET.maxPageTimeoutMs,
+            maxItemsPerPage: opts?.maxItemsPerPage ?? DEFAULT_PDF_IMPORT_BUDGET.maxItemsPerPage,
+            maxCharsPerPage: opts?.maxCharsPerPage ?? DEFAULT_PDF_IMPORT_BUDGET.maxCharsPerPage,
+          });
+          let cover: string | undefined;
+          if (opts?.renderCover) {
+            cover = await renderFirstPageCover(page);
+          }
+          return {
+            pageData: {
+              pageNumber,
+              width: viewport.width,
+              height: viewport.height,
+              items,
+            },
+            cover,
+          };
+        } finally {
+          page.cleanup();
+        }
+      },
+      destroy: cleanupAll,
+    };
+  } catch (err) {
+    await cleanupAll();
+    throw err;
+  }
 }
 
 function yieldToMainThread(): Promise<void> {
@@ -363,183 +527,142 @@ function yieldToMainThread(): Promise<void> {
 }
 
 export interface ParsePdfOptions {
-  onProgress?: (message: string) => void;
+  signal?: AbortSignal;
+  onProgress?: ImportProgressCallback;
   layoutConfig?: Partial<PdfLayoutConfig>;
+  budget?: Partial<PdfImportBudget>;
 }
 
+/**
+ * 内存有界的单次解析入口（供 parseBookFile 直接调用以及无 Web Locks 环境降级使用）。
+ */
 export async function parsePdf(
   file: File,
   preloadedBuffer?: ArrayBuffer,
   options?: ParsePdfOptions,
 ): Promise<ParsedBook> {
-  const buffer = preloadedBuffer ?? (await file.arrayBuffer());
-  // 先计算 bookId，再将 buffer 交给 pdf.js Worker，避免额外拷贝一份 150MB 内存
-  const bookId = (await sha256Hex(buffer)).slice(0, 32);
-
-  const pdfjs = await loadPdfJs();
-  const base = getBaseUrl();
-
-  let pdf: PdfJsDocLike;
-  let loadTimeoutId: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const loadingTask = pdfjs.getDocument({
-      data: new Uint8Array(buffer),
-      isEvalSupported: false,
-      useSystemFonts: false,
-      cMapUrl: `${base}pdfjs/cmaps/`,
-      cMapPacked: true,
-      standardFontDataUrl: `${base}pdfjs/standard_fonts/`,
-    });
-    const timeoutPromise = new Promise<never>((_, reject) => {
-      loadTimeoutId = setTimeout(() => {
-        const timeoutErr = new Error('PDF_LOAD_TIMEOUT');
-        timeoutErr.name = 'PdfLoadTimeout';
-        reject(timeoutErr);
-      }, PDF_LOAD_TIMEOUT_MS);
-    });
-    pdf = await Promise.race([loadingTask.promise, timeoutPromise]);
-  } catch (err) {
-    console.error('[pdf] getDocument 失败：', err);
-    const name = err && typeof err === 'object' && 'name' in err ? String(err.name) : '';
-    if (name === 'PasswordException') {
-      throw new Error('该 PDF 有密码，暂不支持');
-    }
-    if (name === 'PdfLoadTimeout') {
-      throw new Error('PDF 解析超时，请检查文件或刷新页面后重试');
-    }
-    throw new Error('PDF 文件损坏或无法解析');
-  } finally {
-    if (loadTimeoutId !== undefined) clearTimeout(loadTimeoutId);
+  const budget: PdfImportBudget = { ...DEFAULT_PDF_IMPORT_BUDGET, ...options?.budget };
+  if (file.size > budget.maxFileBytes) {
+    const limitMb = Math.round(budget.maxFileBytes / (1024 * 1024));
+    throw new PdfImportError('FILE_TOO_LARGE', `文件过大，PDF 格式最大支持 ${limitMb}MB`);
   }
 
+  throwIfAborted(options?.signal);
+  const buffer = preloadedBuffer ?? (await file.arrayBuffer());
+  throwIfAborted(options?.signal);
+  const bookId = (await sha256Hex(buffer)).slice(0, 32);
+
+  options?.onProgress?.('正在加载 PDF…', {
+    stage: 'loading',
+    percent: 1,
+    message: '正在加载 PDF…',
+  });
+
+  const source = await openPdfJsSource(buffer, file.name, { signal: options?.signal });
+  const totalDeadline = performance.now() + budget.maxTotalTimeoutMs;
+
   try {
-    const numPages = pdf.numPages;
-    if (numPages <= 0) {
-      throw new Error('PDF 文件损坏或无法解析');
-    }
-    if (numPages > MAX_PDF_PAGES) {
-      throw new Error(`PDF 页数过多（${numPages} 页，最大支持 ${MAX_PDF_PAGES} 页）`);
+    const numPages = source.numPages;
+
+    // 1. 全文分布轻采样构建页眉/页脚模板（最多 24 页，不凭采样提前判无正文）
+    options?.onProgress?.('正在分析 PDF 版面…', {
+      stage: 'sampling',
+      percent: 3,
+      totalPages: numPages,
+      message: '正在分析 PDF 版面…',
+    });
+
+    const sampleNums = selectHeaderFooterSamplePages(numPages, budget.maxSamplePages);
+    const sampledPages: PdfPageData[] = [];
+    for (const pNum of sampleNums) {
+      throwIfAborted(options?.signal);
+      const extracted = await source.extractPage(pNum, {
+        signal: options?.signal,
+        timeoutMs: budget.maxPageTimeoutMs,
+        maxItemsPerPage: budget.maxItemsPerPage,
+        maxCharsPerPage: budget.maxCharsPerPage,
+      });
+      sampledPages.push(extracted.pageData);
     }
 
-    // 1. 抽样初筛（仅用于快速确认存在可读正文；抽样未命中时不提前拒绝，继续全量检查）
-    const samplePages = getScanSamplePageNumbers(numPages);
-    let sampleFoundReadable = false;
-    for (const pNum of samplePages) {
-      const page = await pdf.getPage(pNum);
-      try {
-        const tc = await page.getTextContent();
-        if (hasReadableBodyItems(tc.items)) {
-          sampleFoundReadable = true;
-          break;
-        }
-      } finally {
-        page.cleanup();
-      }
-    }
-    void sampleFoundReadable;
+    const templates = extractHeaderFooterTemplates(sampledPages, numPages, options?.layoutConfig);
 
-    // 2. 元数据与书签目录
-    let metaTitle: string | undefined;
-    let metaAuthor: string | undefined;
-    try {
-      const meta = await pdf.getMetadata();
-      metaTitle = sanitizeMetaString(meta.info?.Title, 120);
-      metaAuthor = sanitizeMetaString(meta.info?.Author, 80);
-    } catch {
-      // 忽略损坏的元数据字典
-    }
-    const title = metaTitle || stripBookExtension(file.name) || '未命名 PDF';
-    const outline = await extractOutlineEntries(pdf);
+    // 2. 逐页增量提取与章节组装
+    const assembler = new PdfChapterAssembler({
+      bookId,
+      bookTitle: source.title,
+      totalPages: numPages,
+      outline: source.outline,
+      templates,
+      layoutConfig: { ...DEFAULT_PDF_LAYOUT_CONFIG, ...options?.layoutConfig },
+      budget,
+    });
 
-    // 3. 逐页提取文字项 + 第 1 页封面渲染，按 ~50ms 耗时让出主线程并立即 page.cleanup()
-    const pagesData: PdfPageData[] = [];
     let cover: string | undefined;
     let lastYield = performance.now();
 
     for (let pageNum = 1; pageNum <= numPages; pageNum++) {
+      throwIfAborted(options?.signal);
+      if (performance.now() > totalDeadline) {
+        throw new PdfImportError('TIMEOUT', 'PDF 解析总耗时超出上限，已中止');
+      }
+
       if (pageNum === 1 || pageNum === numPages || performance.now() - lastYield >= YIELD_INTERVAL_MS) {
-        options?.onProgress?.(`正在解析 PDF ${pageNum}/${numPages} 页`);
+        const pct = Math.min(90, Math.round(5 + (pageNum / numPages) * 85));
+        const msg = `正在解析 PDF ${pageNum}/${numPages} 页`;
+        options?.onProgress?.(msg, {
+          stage: 'extracting',
+          percent: pct,
+          currentPage: pageNum,
+          totalPages: numPages,
+          message: msg,
+        });
         if (pageNum > 1) {
           await yieldToMainThread();
           lastYield = performance.now();
         }
       }
 
-      const page = await pdf.getPage(pageNum);
-      try {
-        const viewport = page.getViewport({ scale: 1 });
-        const tc = await page.getTextContent();
-        pagesData.push({
-          pageNumber: pageNum,
-          width: viewport.width,
-          height: viewport.height,
-          items: extractItemsFromTextContent(tc.items),
-        });
+      const extracted = await source.extractPage(pageNum, {
+        signal: options?.signal,
+        timeoutMs: budget.maxPageTimeoutMs,
+        maxItemsPerPage: budget.maxItemsPerPage,
+        maxCharsPerPage: budget.maxCharsPerPage,
+        renderCover: pageNum === 1,
+      });
 
-        if (pageNum === 1) {
-          cover = await renderFirstPageCover(page);
-        }
-      } finally {
-        page.cleanup();
+      if (pageNum === 1 && extracted.cover) {
+        cover = extracted.cover;
       }
+
+      assembler.pushPage(extracted.pageData);
     }
 
-    // 4. 第二层纯函数版面分析与全量可读正文校验
-    const layout = analyzePdfPages(pagesData, {
-      ...DEFAULT_PDF_LAYOUT_CONFIG,
-      ...options?.layoutConfig,
-    });
+    throwIfAborted(options?.signal);
+    const assembled = assembler.finalize();
 
-    const readableEntries = layout.entries.filter((e) => !isStandalonePageMarker(e.text));
-    if (readableEntries.length === 0) {
-      throw new Error(NO_READABLE_TEXT_ERROR);
+    if (assembled.chapters.length === 0) {
+      throw new PdfImportError('NO_READABLE_TEXT', NO_READABLE_TEXT_ERROR);
     }
-
-    // 5. 构建章节与统一 ParsedBook
-    const rawChapters = buildChaptersFromEntries(readableEntries, outline, numPages, title);
-    const chapters: Chapter[] = rawChapters.map((rc, idx) => {
-      const chapterId = `${bookId}:c${idx}`;
-      const paragraphs: Paragraph[] = rc.paragraphs.map((text, pi) => ({
-        id: `${chapterId}:${pi}`,
-        html: `<p>${escapeHtml(text)}</p>`,
-        text,
-        hash: cyrb53(text),
-      }));
-      return {
-        id: chapterId,
-        bookId,
-        index: idx,
-        title: rc.title,
-        paragraphs,
-      };
-    });
-
-    const metas: ChapterMeta[] = chapters.map((c) => ({
-      id: c.id,
-      index: c.index,
-      title: c.title,
-    }));
 
     const book: Book = {
       id: bookId,
-      title,
-      ...(metaAuthor ? { author: metaAuthor } : {}),
+      title: source.title,
+      ...(source.author ? { author: source.author } : {}),
       ...(cover ? { cover } : {}),
       format: 'pdf',
-      chapters: metas,
+      chapters: assembled.chapterMetas,
       addedAt: Date.now(),
     };
 
     return {
       book,
-      chapters,
-      ...(layout.suspectedTwoColumn
+      chapters: assembled.chapters,
+      ...(assembled.suspectedTwoColumn
         ? { importNote: '检测到可能是双栏排版，文字顺序可能错乱' }
         : {}),
     };
   } finally {
-    await pdf.destroy().catch(() => {
-      // 忽略清理异常
-    });
+    await source.destroy();
   }
 }

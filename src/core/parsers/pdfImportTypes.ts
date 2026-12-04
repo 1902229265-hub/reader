@@ -36,14 +36,28 @@ export class PdfImportError extends Error {
 /* ------------------------------------------------------------------ */
 
 export interface PdfImportBudget {
-  /** 单文件体积上限（字节） */
+  /** 单文件体积上限（字节，150 MiB） */
   maxFileBytes: number;
   /** 整本书累计提取字符预算上限 */
   maxTotalChars: number;
+  /** 单批最多处理页数 */
+  maxPagesPerBatch: number;
+  /** 单批累计字符上限 */
+  maxCharsPerBatch: number;
+  /** 单批累计文本项上限 */
+  maxItemsPerBatch: number;
   /** 单页最大文本项数（防止复杂矢量/表单页卡死） */
   maxItemsPerPage: number;
   /** 单页最大字符数 */
   maxCharsPerPage: number;
+  /** 单页提取超时（毫秒，默认 30s） */
+  maxPageTimeoutMs: number;
+  /** 全流程解析超时（毫秒，默认 30min） */
+  maxTotalTimeoutMs: number;
+  /** 暂存序列化总量上限（字节，默认 256 MiB） */
+  maxStagingBytes: number;
+  /** 无 Web Locks 时降级方案一的安全字符上限 */
+  maxSinglePassFallbackChars: number;
   /** 单个书签/标题区间触发确定性子切分的页数阈值 */
   maxPagesPerChapter: number;
   /** 单个书签/标题区间触发确定性子切分的字符预算阈值 */
@@ -54,19 +68,67 @@ export interface PdfImportBudget {
   defaultSubSplitPages: number;
   /** 页眉/页脚轻采样最多抽样页数 */
   maxSamplePages: number;
+  /** 最终原子发布事务内每批搬运章节数 */
+  publishBatchChapters: number;
 }
 
 export const DEFAULT_PDF_IMPORT_BUDGET: PdfImportBudget = {
   maxFileBytes: 150 * 1024 * 1024,
   maxTotalChars: 15_000_000,
-  maxItemsPerPage: 20_000,
+  maxPagesPerBatch: 20,
+  maxCharsPerBatch: 400_000,
+  maxItemsPerBatch: 80_000,
+  maxItemsPerPage: 50_000,
   maxCharsPerPage: 100_000,
+  maxPageTimeoutMs: 30_000,
+  maxTotalTimeoutMs: 30 * 60 * 1000,
+  maxStagingBytes: 256 * 1024 * 1024,
+  maxSinglePassFallbackChars: 3_000_000,
   maxPagesPerChapter: 80,
   maxChapterChars: 300_000,
   maxSingleBlockChars: 100_000,
   defaultSubSplitPages: 10,
   maxSamplePages: 24,
+  publishBatchChapters: 30,
 };
+
+/* ------------------------------------------------------------------ */
+/* 导入阶段进度与暂存任务清单                                           */
+/* ------------------------------------------------------------------ */
+
+export type PdfImportStage =
+  | 'loading'
+  | 'sampling'
+  | 'extracting'
+  | 'assembling'
+  | 'publishing'
+  | 'done';
+
+export interface PdfImportProgress {
+  stage: PdfImportStage;
+  /** 0–100（发布事务提交前最高 99，提交后才上报 100） */
+  percent: number;
+  currentPage?: number;
+  totalPages?: number;
+  message: string;
+}
+
+export type ImportProgressCallback = (message: string, detail?: PdfImportProgress) => void;
+
+export interface PdfImportManifest {
+  runId: string;
+  bookId: string;
+  stagePrefix: string;
+  rawBookId: string;
+  readyBookId: string;
+  status: 'staging_raw' | 'assembling_ready' | 'publishing';
+  totalPages: number;
+  processedPages: number;
+  rawBatchCount: number;
+  readyChapterCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
 
 /* ------------------------------------------------------------------ */
 /* 页眉/页脚采样模板                                                    */

@@ -1,6 +1,20 @@
 import { db } from './db';
-import { parseBookFile } from './parsers';
+import {
+  assertFileSizeBeforeRead,
+  detectBookFormat,
+  FORMAT_MAX_BYTES,
+  parseBookFile,
+  type ImportProgressCallback,
+  type PdfImportProgress,
+} from './parsers';
+import { sha256Hex } from './parsers/common';
+import { openPdfJsSource } from './parsers/pdf';
+import { PdfImportError } from './parsers/pdfImportTypes';
+import { recoverStalePdfImports, runBatchedPdfImport } from './pdfImportSession';
 import type { Book, Chapter } from './types';
+
+export { recoverStalePdfImports };
+export type { ImportProgressCallback, PdfImportProgress };
 
 export interface ImportResult {
   book: Book;
@@ -9,12 +23,92 @@ export interface ImportResult {
   importNote?: string;
 }
 
-/** 解析并存入本地数据库。同一本书（文件内容相同）不会重复导入 */
+export interface ImportBookOptions {
+  signal?: AbortSignal;
+  onProgress?: ImportProgressCallback;
+}
+
+/**
+ * 解析并存入本地数据库。同一本书（文件内容相同）不会重复导入。
+ * - 向后兼容：第二参数既可传旧版 `(message: string) => void`，也可传 `{ signal, onProgress }`；
+ * - PDF 走三阶段有界分批暂存与单一纯数据库原子发布流水（含前置体积校验、判重短路、Web Locks 保护）。
+ */
 export async function importBookFile(
   file: File,
-  onProgress?: (message: string) => void,
+  onProgressOrOptions?: ImportProgressCallback | ImportBookOptions,
 ): Promise<ImportResult> {
-  const parsed = await parseBookFile(file, onProgress);
+  const opts: ImportBookOptions =
+    typeof onProgressOrOptions === 'function'
+      ? { onProgress: onProgressOrOptions }
+      : (onProgressOrOptions ?? {});
+  const { signal, onProgress } = opts;
+
+  // 在调用 file.arrayBuffer() 之前先拦截超体积文件
+  assertFileSizeBeforeRead(file);
+  if (signal?.aborted) {
+    throw new PdfImportError('CANCELLED', '已取消导入');
+  }
+
+  const buffer = await file.arrayBuffer();
+  if (signal?.aborted) {
+    throw new PdfImportError('CANCELLED', '已取消导入');
+  }
+  if (buffer.byteLength === 0) {
+    throw new Error('文件内容为空，无法导入');
+  }
+
+  const format = await detectBookFormat(buffer, file.name, file.type);
+
+  if (format === 'pdf') {
+    if (buffer.byteLength > FORMAT_MAX_BYTES.pdf) {
+      const limitMb = Math.round(FORMAT_MAX_BYTES.pdf / (1024 * 1024));
+      throw new PdfImportError('FILE_TOO_LARGE', `文件过大，PDF 格式最大支持 ${limitMb}MB`);
+    }
+
+    onProgress?.('正在校验 PDF 文件…', {
+      stage: 'loading',
+      percent: 1,
+      message: '正在校验 PDF 文件…',
+    });
+
+    const bookId = (await sha256Hex(buffer)).slice(0, 32);
+    if (signal?.aborted) {
+      throw new PdfImportError('CANCELLED', '已取消 PDF 导入');
+    }
+
+    // 启动 PDF.js 前先判重短路，避免重复解析大 PDF
+    const existing = await db.books.get(bookId);
+    if (existing) {
+      return { book: existing, alreadyExisted: true, coverUpdated: false };
+    }
+
+    onProgress?.('正在加载 PDF…', {
+      stage: 'loading',
+      percent: 2,
+      message: '正在加载 PDF…',
+    });
+
+    const source = await openPdfJsSource(buffer, file.name, { signal });
+    try {
+      const res = await runBatchedPdfImport({
+        bookId,
+        source,
+        signal,
+        onProgress,
+      });
+      return {
+        book: res.book,
+        alreadyExisted: res.alreadyExisted,
+        coverUpdated: res.coverUpdated,
+        ...(res.importNote ? { importNote: res.importNote } : {}),
+      };
+    } finally {
+      await source.destroy();
+    }
+  }
+
+  // 非 PDF 格式（EPUB / TXT / FB2 / RTF）保持 100% 既有路径
+  const parsed = await parseBookFile(file, { signal, onProgress });
 
   const existing = await db.books.get(parsed.book.id);
   if (existing) {
