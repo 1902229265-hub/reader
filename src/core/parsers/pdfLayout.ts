@@ -1,4 +1,14 @@
 import { isChapterHeading, splitLongParagraph } from './textToBook';
+import {
+  DEFAULT_PDF_IMPORT_BUDGET,
+  PdfImportError,
+  type PdfCrossPageCarry,
+  type PdfHeaderFooterCandidate,
+  type PdfHeaderFooterTemplates,
+  type PdfImportBudget,
+  type PdfPageLayoutOutput,
+  type PdfPageParagraph,
+} from './pdfImportTypes';
 
 /* ------------------------------------------------------------------ */
 /* 中间数据结构（不依赖 pdfjs-dist，便于纯函数测试）                    */
@@ -515,5 +525,369 @@ export function analyzePdfPages(
     paragraphs: entries.map((e) => e.text),
     suspectedTwoColumn,
     removedHeaderFooterCount,
+  };
+}
+
+/* ------------------------------------------------------------------ */
+/* 增量版面分析接口（供分批状态机按页/小批调用，不影响旧入口行为）       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * 在全文范围（含首尾）均匀选取最多 maxSamples（默认 24）个页码用于轻采样页眉/页脚。
+ */
+export function selectHeaderFooterSamplePages(
+  totalPages: number,
+  maxSamples = DEFAULT_PDF_IMPORT_BUDGET.maxSamplePages,
+): number[] {
+  if (totalPages <= 0) return [];
+  const cap = Math.max(1, Math.floor(maxSamples));
+  if (totalPages <= cap) {
+    return Array.from({ length: totalPages }, (_, i) => i + 1);
+  }
+  const set = new Set<number>();
+  set.add(1);
+  set.add(totalPages);
+  for (let i = 1; i < cap - 1; i++) {
+    const p = Math.round(1 + ((totalPages - 1) * i) / (cap - 1));
+    set.add(Math.min(totalPages, Math.max(1, p)));
+  }
+  return Array.from(set).sort((a, b) => a - b);
+}
+
+/**
+ * 基于全文轻采样页面提取页眉/页脚候选模板：
+ * - 仅检查顶部/底部 10% 区域，保留标题保护（匹配章节标题规则的行一律不作为候选）；
+ * - 记录平均字号与区域位置，不确定候选宁可保留；
+ * - 绝不凭采样结果提前判"无正文"。
+ */
+export function extractHeaderFooterTemplates(
+  sampledPages: readonly PdfPageData[],
+  totalPages: number,
+  configOverrides?: Partial<PdfLayoutConfig>,
+): PdfHeaderFooterTemplates {
+  const cfg: PdfLayoutConfig = { ...DEFAULT_PDF_LAYOUT_CONFIG, ...configOverrides };
+  const headers = new Map<string, PdfHeaderFooterCandidate>();
+  const footers = new Map<string, PdfHeaderFooterCandidate>();
+
+  const sampleCount = sampledPages.length;
+  if (sampleCount < cfg.headerFooterMinPages) {
+    return { sampledPages: sampleCount, totalPages, headers, footers };
+  }
+
+  interface Acc {
+    count: number;
+    fontSum: number;
+    buckets: Set<number>;
+  }
+
+  const headerAcc = new Map<string, Acc>();
+  const footerAcc = new Map<string, Acc>();
+  const safeTotal = Math.max(totalPages, sampleCount, 1);
+
+  for (const page of sampledPages) {
+    const lines = clusterPageLines(page, cfg);
+    const bodyLines = lines.filter(
+      (l) => !isInHeaderZone(l, page.height, cfg) && !isInFooterZone(l, page.height, cfg),
+    );
+    const pageBodyFont = median(bodyLines.map((l) => l.fontSize));
+    const seenHeader = new Set<string>();
+    const seenFooter = new Set<string>();
+    // 将全文划为首/中/尾三段，避免仅在局部出现的文本被误判为全书页眉
+    const bucket = Math.min(2, Math.floor(((page.pageNumber - 1) / safeTotal) * 3));
+
+    for (const line of lines) {
+      if (isChapterHeading(line.text)) continue;
+      // 页眉/页脚字号通常不大于正文主字号；字号明显偏大时视为正文/标题，不纳入候选
+      if (pageBodyFont > 0 && line.fontSize > pageBodyFont * 1.05) continue;
+      const tpl = normalizeHeaderFooterTemplate(line.text);
+      if (!tpl) continue;
+
+      if (isInHeaderZone(line, page.height, cfg) && !seenHeader.has(tpl)) {
+        seenHeader.add(tpl);
+        const cur = headerAcc.get(tpl) ?? { count: 0, fontSum: 0, buckets: new Set<number>() };
+        cur.count++;
+        cur.fontSum += line.fontSize;
+        cur.buckets.add(bucket);
+        headerAcc.set(tpl, cur);
+      }
+      if (isInFooterZone(line, page.height, cfg) && !seenFooter.has(tpl)) {
+        seenFooter.add(tpl);
+        const cur = footerAcc.get(tpl) ?? { count: 0, fontSum: 0, buckets: new Set<number>() };
+        cur.count++;
+        cur.fontSum += line.fontSize;
+        cur.buckets.add(bucket);
+        footerAcc.set(tpl, cur);
+      }
+    }
+  }
+
+  const minRepeat = Math.ceil(sampleCount * cfg.headerFooterMinPageRatio);
+  const finalizeMap = (
+    src: Map<string, Acc>,
+    zone: 'header' | 'footer',
+    dest: Map<string, PdfHeaderFooterCandidate>,
+  ) => {
+    for (const [template, acc] of src) {
+      if (acc.count < minRepeat) continue;
+      const sampleRatio = acc.count / sampleCount;
+      // 样本充足时，要求跨至少两个区段或命中率 ≥ 45%，不确定候选宁可保留
+      if (sampleCount >= 6 && acc.buckets.size < 2 && sampleRatio < 0.45) {
+        continue;
+      }
+      dest.set(template, {
+        template,
+        zone,
+        avgFontSize: acc.fontSum / acc.count,
+        count: acc.count,
+        sampleRatio,
+      });
+    }
+  };
+
+  finalizeMap(headerAcc, 'header', headers);
+  finalizeMap(footerAcc, 'footer', footers);
+
+  return { sampledPages: sampleCount, totalPages, headers, footers };
+}
+
+function matchesTemplateCandidate(
+  line: ClusteredLine,
+  candidate: PdfHeaderFooterCandidate | undefined,
+): boolean {
+  if (!candidate) return false;
+  // 字号偏差过大时视为正文而非页眉/页脚，避免误删后半本正文
+  const fontTol = Math.max(2, candidate.avgFontSize * 0.25);
+  return Math.abs(line.fontSize - candidate.avgFontSize) <= fontTol;
+}
+
+export interface AnalyzePdfPageIncrementalOptions {
+  templates?: PdfHeaderFooterTemplates;
+  carry?: PdfCrossPageCarry | null;
+  config?: Partial<PdfLayoutConfig>;
+  budget?: Partial<PdfImportBudget>;
+}
+
+/**
+ * 单页可增量版面分析：
+ * - 单页独立计算行距、正文左边界与最大行宽；
+ * - 校验单页复杂度与字符预算；
+ * - 仅当 page.pageNumber === carry.lastPage + 1 时才允许跨页接续，避免跨空白页误拼。
+ */
+export function analyzePdfPageIncremental(
+  page: PdfPageData,
+  options?: AnalyzePdfPageIncrementalOptions,
+): PdfPageLayoutOutput {
+  const cfg: PdfLayoutConfig = { ...DEFAULT_PDF_LAYOUT_CONFIG, ...options?.config };
+  const budget: PdfImportBudget = { ...DEFAULT_PDF_IMPORT_BUDGET, ...options?.budget };
+
+  const itemCount = page.items.length;
+  if (itemCount > budget.maxItemsPerPage) {
+    throw new PdfImportError(
+      'PAGE_TOO_COMPLEX',
+      `第 ${page.pageNumber} 页版面过于复杂（文本项 ${itemCount} 超出上限 ${budget.maxItemsPerPage}）`,
+      { pageNumber: page.pageNumber, itemCount, limit: budget.maxItemsPerPage },
+    );
+  }
+
+  let rawCharCount = 0;
+  for (const it of page.items) {
+    rawCharCount += it.str.length;
+  }
+  if (rawCharCount > budget.maxCharsPerPage) {
+    throw new PdfImportError(
+      'PAGE_TOO_COMPLEX',
+      `第 ${page.pageNumber} 页字符数过多（${rawCharCount} 超出单页上限 ${budget.maxCharsPerPage}）`,
+      { pageNumber: page.pageNumber, charCount: rawCharCount, limit: budget.maxCharsPerPage },
+    );
+  }
+
+  const lines = clusterPageLines(page, cfg);
+  if (lines.length === 0) {
+    return {
+      pageNumber: page.pageNumber,
+      paragraphs: [],
+      mergedPrevCarry: false,
+      nextCarry: null,
+      hasBodyText: false,
+      suspectedTwoColumn: false,
+      removedHeaderFooterCount: 0,
+      itemCount,
+      charCount: 0,
+    };
+  }
+
+  const templates = options?.templates;
+  let removedHeaderFooterCount = 0;
+  const kept: ClusteredLine[] = [];
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const inHeader = isInHeaderZone(line, page.height, cfg);
+    const inFooter = isInFooterZone(line, page.height, cfg);
+    const isEdgeLine = i === 0 || i === lines.length - 1;
+
+    if (!isChapterHeading(line.text)) {
+      const tpl = normalizeHeaderFooterTemplate(line.text);
+      if (inHeader && matchesTemplateCandidate(line, templates?.headers.get(tpl))) {
+        removedHeaderFooterCount++;
+        continue;
+      }
+      if (inFooter && matchesTemplateCandidate(line, templates?.footers.get(tpl))) {
+        removedHeaderFooterCount++;
+        continue;
+      }
+      if ((inHeader || inFooter || isEdgeLine) && isStandalonePageNumber(line.text)) {
+        removedHeaderFooterCount++;
+        continue;
+      }
+    }
+
+    kept.push(line);
+  }
+
+  if (kept.length === 0) {
+    return {
+      pageNumber: page.pageNumber,
+      paragraphs: [],
+      mergedPrevCarry: false,
+      nextCarry: null,
+      hasBodyText: false,
+      suspectedTwoColumn: false,
+      removedHeaderFooterCount,
+      itemCount,
+      charCount: 0,
+    };
+  }
+
+  const suspectedTwoColumn = isPageSuspectedTwoColumn(kept, page.width, cfg);
+
+  // 单页独立计算行距、正文左边界与最大行宽
+  const gaps: number[] = [];
+  for (let i = 1; i < kept.length; i++) {
+    const g = kept[i - 1].y - kept[i].y;
+    if (g > 0) gaps.push(g);
+  }
+  const medianFont = median(kept.map((l) => l.fontSize)) || 12;
+  const medianGap = median(gaps) || medianFont * 1.3;
+  const bodyLeft = quantile(
+    kept.map((l) => l.x),
+    0.2,
+  );
+  const maxLineWidth = Math.max(...kept.map((l) => l.width), 1);
+
+  const pageParas: PdfPageParagraph[] = [];
+  let curText = '';
+  let curStartIndent = false;
+  let curIsHeading = false;
+  let prevLine: ClusteredLine | null = null;
+
+  const flush = () => {
+    const trimmed = curText.trim();
+    if (!trimmed) return;
+    pageParas.push({
+      text: trimmed,
+      startPage: page.pageNumber,
+      endPage: page.pageNumber,
+      endedWithTerminalPunct: TERMINAL_PUNCT_RE.test(trimmed),
+      startsWithIndent: curStartIndent,
+      isHeading: curIsHeading,
+    });
+    curText = '';
+    curStartIndent = false;
+    curIsHeading = false;
+  };
+
+  for (const line of kept) {
+    const lineIsHeading = isChapterHeading(line.text);
+    const lineIndented = line.x - bodyLeft > line.fontSize * cfg.paragraphIndentRatio;
+
+    if (!prevLine) {
+      curText = line.text;
+      curStartIndent = lineIndented;
+      curIsHeading = lineIsHeading;
+      prevLine = line;
+      continue;
+    }
+
+    const gap = prevLine.y - line.y;
+    const prevEnded = TERMINAL_PUNCT_RE.test(prevLine.text);
+    const prevShort = prevLine.width < maxLineWidth * cfg.shortLineWidthRatio;
+
+    const isNewParagraph =
+      curIsHeading ||
+      lineIsHeading ||
+      gap > medianGap * cfg.paragraphGapMultiplier ||
+      (lineIndented && prevEnded) ||
+      (prevShort && prevEnded);
+
+    if (isNewParagraph) {
+      flush();
+      curText = line.text;
+      curStartIndent = lineIndented;
+      curIsHeading = lineIsHeading;
+    } else {
+      curText = mergeLineText(curText, line.text);
+    }
+
+    prevLine = line;
+  }
+  flush();
+
+  const charCount = pageParas.reduce((sum, p) => sum + p.text.length, 0);
+
+  // 跨页衔接：仅当与上一实际正文页严格相邻（无空白页间隔）且满足衔接条件时合并
+  const carry = options?.carry ?? null;
+  let mergedPrevCarry = false;
+  let mergedCarryText: string | undefined;
+  let mergedCarryEndedWithTerminalPunct: boolean | undefined;
+
+  if (
+    carry &&
+    pageParas.length > 0 &&
+    page.pageNumber === carry.lastPage + 1 &&
+    !carry.isHeading &&
+    !carry.endedWithTerminalPunct &&
+    !pageParas[0].isHeading &&
+    !pageParas[0].startsWithIndent
+  ) {
+    const first = pageParas.shift()!;
+    mergedPrevCarry = true;
+    mergedCarryText = mergeLineText(carry.text, first.text);
+    mergedCarryEndedWithTerminalPunct = TERMINAL_PUNCT_RE.test(mergedCarryText);
+  }
+
+  let nextCarry: PdfCrossPageCarry | null = null;
+  if (pageParas.length > 0) {
+    const last = pageParas[pageParas.length - 1];
+    nextCarry = {
+      text: last.text,
+      startPage: last.startPage,
+      lastPage: page.pageNumber,
+      endedWithTerminalPunct: last.endedWithTerminalPunct,
+      startsWithIndent: last.startsWithIndent,
+      isHeading: last.isHeading,
+    };
+  } else if (mergedPrevCarry && carry && mergedCarryText !== undefined) {
+    nextCarry = {
+      text: mergedCarryText,
+      startPage: carry.startPage,
+      lastPage: page.pageNumber,
+      endedWithTerminalPunct: Boolean(mergedCarryEndedWithTerminalPunct),
+      startsWithIndent: carry.startsWithIndent,
+      isHeading: carry.isHeading,
+    };
+  }
+
+  return {
+    pageNumber: page.pageNumber,
+    paragraphs: pageParas,
+    mergedPrevCarry,
+    ...(mergedPrevCarry ? { mergedCarryText, mergedCarryEndedWithTerminalPunct } : {}),
+    nextCarry,
+    hasBodyText: pageParas.length > 0 || mergedPrevCarry,
+    suspectedTwoColumn,
+    removedHeaderFooterCount,
+    itemCount,
+    charCount,
   };
 }
