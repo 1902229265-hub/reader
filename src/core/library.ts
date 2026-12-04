@@ -10,8 +10,11 @@ export interface ImportResult {
 }
 
 /** 解析并存入本地数据库。同一本书（文件内容相同）不会重复导入 */
-export async function importBookFile(file: File): Promise<ImportResult> {
-  const parsed = await parseBookFile(file);
+export async function importBookFile(
+  file: File,
+  onProgress?: (message: string) => void,
+): Promise<ImportResult> {
+  const parsed = await parseBookFile(file, onProgress);
 
   const existing = await db.books.get(parsed.book.id);
   if (existing) {

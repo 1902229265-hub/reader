@@ -2,6 +2,7 @@ import JSZip from 'jszip';
 import type { BookFormat } from '../types';
 import { parseEpub } from './epub';
 import { parseFb2 } from './fb2';
+import { parsePdf } from './pdf';
 import { parseRtf } from './rtf';
 import { parseTxt } from './txt';
 import type { ParsedBook } from './types';
@@ -11,12 +12,15 @@ export type { ParsedBook } from './types';
 const MB = 1024 * 1024;
 
 /**
- * 阶段 1 开放导入的扩展名单一数据源。
+ * 开放导入的扩展名单一数据源。
  * 书架的文件选择框 accept 与拖放过滤统一从此常量读取。
  */
-export const SUPPORTED_EXTENSIONS = ['.epub', '.txt', '.fb2', '.fb2.zip', '.rtf'] as const;
+export const SUPPORTED_EXTENSIONS = ['.epub', '.txt', '.fb2', '.fb2.zip', '.rtf', '.pdf'] as const;
 
-export const ACCEPT_FILE_TYPES = SUPPORTED_EXTENSIONS.join(',');
+/** 文件选择框 accept：将双扩展名 .fb2.zip 映射为 .zip 以兼容各系统文件对话框（拖放与解析仍严格校验 .fb2.zip） */
+export const ACCEPT_FILE_TYPES = SUPPORTED_EXTENSIONS.map((ext) =>
+  ext === '.fb2.zip' ? '.zip' : ext,
+).join(',');
 
 /** 各格式单文件大小上限（字节） */
 export const FORMAT_MAX_BYTES: Record<BookFormat, number> = {
@@ -75,7 +79,6 @@ const REJECTED_NON_TEXT_EXTENSIONS = new Set([
   'wasm',
   'sqlite',
   'db',
-  'pdf',
   'mobi',
   'azw',
   'azw3',
@@ -146,9 +149,25 @@ function looksLikeFb2Xml(bytes: Uint8Array): boolean {
   return /<FictionBook\b/i.test(head);
 }
 
+function hasPdfHeaderWithin1024(bytes: Uint8Array): boolean {
+  const limit = Math.min(bytes.length, 1024);
+  for (let i = 0; i <= limit - 5; i++) {
+    if (
+      bytes[i] === 0x25 && // %
+      bytes[i + 1] === 0x50 && // P
+      bytes[i + 2] === 0x44 && // D
+      bytes[i + 3] === 0x46 && // F
+      bytes[i + 4] === 0x2d // -
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * 结合文件头魔数与内容识别真实格式（内容优先于扩展名）：
- * - %PDF- → pdf
+ * - 前 1024 字节内含 %PDF- → pdf
  * - 偏移 60 处为 BOOKMOBI → mobi
  * - PK 开头（ZIP）→ 检查内部是 EPUB 还是 .fb2.zip
  * - {\rtf 开头 → rtf
@@ -162,8 +181,8 @@ export async function detectBookFormat(
 ): Promise<BookFormat> {
   const bytes = new Uint8Array(buffer);
 
-  // 1. PDF
-  if (hasAsciiAt(bytes, 0, '%PDF-')) {
+  // 1. PDF（规范允许 %PDF- 出现在前 1024 字节内）
+  if (hasPdfHeaderWithin1024(bytes)) {
     return 'pdf';
   }
 
@@ -221,7 +240,10 @@ function assertFileSize(format: BookFormat, byteLength: number): void {
 }
 
 /** 统一解析入口：按真实文件内容分发，并校验体积上限 */
-export async function parseBookFile(file: File): Promise<ParsedBook> {
+export async function parseBookFile(
+  file: File,
+  onProgress?: (message: string) => void,
+): Promise<ParsedBook> {
   const buffer = await file.arrayBuffer();
   if (buffer.byteLength === 0) {
     throw new Error('文件内容为空，无法导入');
@@ -240,6 +262,7 @@ export async function parseBookFile(file: File): Promise<ParsedBook> {
     case 'rtf':
       return parseRtf(file, buffer);
     case 'pdf':
+      return parsePdf(file, buffer, { onProgress });
     case 'mobi':
       throw new Error('暂不支持该格式');
   }

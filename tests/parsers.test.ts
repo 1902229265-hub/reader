@@ -146,27 +146,29 @@ test('EPUB 解析回归：抽取 common 后元数据、目录、段落、清洗�
 /* 2. 格式识别、白名单与大小限制                                        */
 /* ------------------------------------------------------------------ */
 
-test('阶段 1 扩展名清单不包含 .pdf 与 .mobi，明显非文本扩展名直接拒绝', async () => {
+test('阶段 2 扩展名清单包含 .pdf 且不包含 .mobi，明显非文本扩展名直接拒绝', async () => {
   assert.equal(isSupportedBookFile('a.epub'), true);
   assert.equal(isSupportedBookFile('a.txt'), true);
   assert.equal(isSupportedBookFile('a.fb2'), true);
   assert.equal(isSupportedBookFile('a.fb2.zip'), true);
   assert.equal(isSupportedBookFile('a.rtf'), true);
-  assert.equal(isSupportedBookFile('a.pdf'), false);
+  assert.equal(isSupportedBookFile('a.pdf'), true);
   assert.equal(isSupportedBookFile('a.mobi'), false);
-  assert.ok(!(SUPPORTED_EXTENSIONS as readonly string[]).includes('.pdf'));
+  assert.ok((SUPPORTED_EXTENSIONS as readonly string[]).includes('.pdf'));
   assert.ok(!(SUPPORTED_EXTENSIONS as readonly string[]).includes('.mobi'));
 
   // 明显非文本扩展名不回退按 TXT
-  for (const badName of ['doc.docx', 'pic.jpg', 'img.png', 'app.exe', 'book.pdf', 'book.mobi']) {
+  for (const badName of ['doc.docx', 'pic.jpg', 'img.png', 'app.exe', 'book.mobi']) {
     const f = makeFile('plain text content', badName);
     await assert.rejects(() => parseBookFile(f), /暂不支持该格式/);
   }
 
-  // 魔数识别 PDF / MOBI
+  // 魔数识别 PDF（含前 1024 字节内带前置垃圾字节）/ MOBI
   const pdfBuf = new TextEncoder().encode('%PDF-1.7\n1 0 obj').buffer;
   assert.equal(await detectBookFormat(pdfBuf, 'fake.txt'), 'pdf');
-  await assert.rejects(() => parseBookFile(makeFile('%PDF-1.7\n1 0 obj', 'fake.txt')), /暂不支持该格式/);
+  const paddedPdf = new Uint8Array(64);
+  paddedPdf.set(new TextEncoder().encode('%PDF-1.4\n'), 32);
+  assert.equal(await detectBookFormat(paddedPdf.buffer, 'fake.txt'), 'pdf');
 
   const mobiBytes = new Uint8Array(80);
   mobiBytes.set(new TextEncoder().encode('BOOKMOBI'), 60);

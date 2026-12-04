@@ -476,7 +476,11 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
   const importFiles = useCallback(
     async (fileList: FileList | File[]) => {
       const files = Array.from(fileList);
-      if (files.length === 0 || importingRef.current) return;
+      if (files.length === 0) return;
+      if (importingRef.current) {
+        showToast('正在导入中，请稍候…', 2500);
+        return;
+      }
 
       const supportedFiles = files.filter((f) => isSupportedBookFile(f.name));
       const skipped = files.length - supportedFiles.length;
@@ -503,7 +507,10 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
               : `正在解析：${f.name}`,
           );
           try {
-            const res = await importBookFile(f);
+            const prefix = supportedFiles.length > 1 ? `(${i + 1}/${supportedFiles.length}) ` : '';
+            const res = await importBookFile(f, (msg) => {
+              showToast(`${prefix}${msg}`);
+            });
             lastTitle = res.book.title;
             lastImportNote = res.importNote;
             if (res.alreadyExisted) {
@@ -513,6 +520,7 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
               okCount++;
             }
           } catch (err) {
+            console.error('[import] 文件解析失败：', f.name, err);
             errors.push(`${f.name}：${err instanceof Error ? err.message : String(err)}`);
           }
         }
@@ -547,6 +555,9 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
           if (errors.length > 0) parts.push(`失败 ${errors.length} 本`);
           showToast(parts.join('，'), 4500);
         }
+      } catch (err) {
+        console.error('[import] 导入流程异常：', err);
+        showToast(`导入失败：${err instanceof Error ? err.message : String(err)}`, 4500);
       } finally {
         importingRef.current = false;
         setImporting(false);
@@ -892,7 +903,7 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
               <BookLineArtIcon />
             </span>
             <span className="bs-empty-title">拖入电子书，或点击导入</span>
-            <span className="bs-empty-sub">支持 EPUB / TXT / FB2 / RTF，全部数据仅保存在本地</span>
+            <span className="bs-empty-sub">支持 EPUB / TXT / FB2 / RTF / PDF，全部数据仅保存在本地</span>
           </button>
         ) : (
           <>
@@ -1161,7 +1172,7 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
               <BookLineArtIcon />
             </span>
             <div className="bs-drop-title">松开鼠标导入电子书</div>
-            <div className="bs-drop-sub">支持同时拖入多个 EPUB / TXT / FB2 / RTF 文件</div>
+            <div className="bs-drop-sub">支持同时拖入多个 EPUB / TXT / FB2 / RTF / PDF 文件</div>
           </div>
         </div>
       )}
