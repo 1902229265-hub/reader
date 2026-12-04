@@ -155,9 +155,9 @@ jobs:
           PKG_LINE=$(printf '%s\n' "${BADGING}" | grep -m1 '^package: ')
           echo "${PKG_LINE}"
 
-          ACTUAL_PKG=$(printf '%s\n' "${PKG_LINE}" | sed -n "s/.*name='\([^']*\)'.*/\1/p")
-          ACTUAL_VCODE=$(printf '%s\n' "${PKG_LINE}" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p")
-          ACTUAL_VNAME=$(printf '%s\n' "${PKG_LINE}" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p")
+          ACTUAL_PKG=$(printf '%s\n' "${PKG_LINE}" | sed -nE "s/^package:[[:space:]]+name='([^']*)'.*/\1/p")
+          ACTUAL_VCODE=$(printf '%s\n' "${PKG_LINE}" | sed -nE "s/.*[[:space:]]versionCode='([^']*)'.*/\1/p")
+          ACTUAL_VNAME=$(printf '%s\n' "${PKG_LINE}" | sed -nE "s/.*[[:space:]]versionName='([^']*)'.*/\1/p")
 
           echo "Package Name : ${ACTUAL_PKG}"
           echo "Version Name : ${ACTUAL_VNAME}"
