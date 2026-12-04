@@ -12,8 +12,8 @@ import { isChapterHeading } from './textToBook';
 import type { ParsedBook } from './types';
 
 export const MAX_PDF_PAGES = 1500;
-const SCAN_MIN_AVG_CHARS = 20;
 const SCAN_SAMPLE_RATIOS = [0.1, 0.3, 0.5, 0.7, 0.9] as const;
+const NO_READABLE_TEXT_ERROR = '未提取到可读正文，可能是扫描件或文字编码不受支持';
 const YIELD_INTERVAL_MS = 50;
 const PDF_LOAD_TIMEOUT_MS = 30_000;
 const COVER_TARGET_WIDTH = 300;
@@ -108,6 +108,32 @@ function sanitizeMetaString(raw: unknown, maxLen: number): string | undefined {
   const repCount = (cleaned.match(/\uFFFD/g) ?? []).length;
   if (repCount / cleaned.length > 0.2) return undefined;
   return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen).trimEnd()}…` : cleaned;
+}
+
+/** 确定性独立页码标记判定（不误判合法短正文） */
+function isStandalonePageMarker(text: string): boolean {
+  const s = text.trim();
+  if (!s || s.length > 24) return false;
+  if (/^[-—–·|\s]*\d{1,5}[-—–·|\s]*$/.test(s)) return true;
+  if (/^[-—–·|\s]*\d{1,5}\s*[/／]\s*\d{1,5}[-—–·|\s]*$/.test(s)) return true;
+  if (/^[-—–·|\s]*[ivxlcdm]{1,7}[-—–·|\s]*$/i.test(s)) return true;
+  if (/^(?:page|p\.)\s*\d{1,5}(?:\s*(?:of|\/)\s*\d{1,5})?$/i.test(s)) return true;
+  if (/^第\s*\d{1,5}\s*页(?:\s*[/／]\s*共?\s*\d{1,5}\s*页?)?$/.test(s)) return true;
+  return false;
+}
+
+/** 判断单页提取项中是否存在除独立页码外的可读正文（不设固定字符数门槛） */
+function hasReadableBodyItems(items: readonly PdfJsTextItemLike[]): boolean {
+  const tokens: string[] = [];
+  for (const it of items) {
+    if (typeof it.str !== 'string') continue;
+    const s = it.str.trim();
+    if (s) tokens.push(s);
+  }
+  if (tokens.length === 0) return false;
+  const joined = tokens.join(' ').trim();
+  if (!joined || isStandalonePageMarker(joined)) return false;
+  return tokens.some((t) => !isStandalonePageMarker(t));
 }
 
 function getScanSamplePageNumbers(numPages: number): number[] {
@@ -395,25 +421,22 @@ export async function parsePdf(
       throw new Error(`PDF 页数过多（${numPages} 页，最大支持 ${MAX_PDF_PAGES} 页）`);
     }
 
-    // 1. 扫描版检测：从全书均匀抽样 5 页（10%、30%、50%、70%、90% 位置；不足 5 页全检）
+    // 1. 抽样初筛（仅用于快速确认存在可读正文；抽样未命中时不提前拒绝，继续全量检查）
     const samplePages = getScanSamplePageNumbers(numPages);
-    let sampleCharTotal = 0;
+    let sampleFoundReadable = false;
     for (const pNum of samplePages) {
       const page = await pdf.getPage(pNum);
       try {
         const tc = await page.getTextContent();
-        for (const it of tc.items) {
-          if (typeof it.str === 'string') {
-            sampleCharTotal += it.str.replace(/\s+/g, '').length;
-          }
+        if (hasReadableBodyItems(tc.items)) {
+          sampleFoundReadable = true;
+          break;
         }
       } finally {
         page.cleanup();
       }
     }
-    if (sampleCharTotal / samplePages.length < SCAN_MIN_AVG_CHARS) {
-      throw new Error('这是扫描版 PDF（没有文字层），暂不支持');
-    }
+    void sampleFoundReadable;
 
     // 2. 元数据与书签目录
     let metaTitle: string | undefined;
@@ -461,18 +484,19 @@ export async function parsePdf(
       }
     }
 
-    // 4. 第二层纯函数版面分析
+    // 4. 第二层纯函数版面分析与全量可读正文校验
     const layout = analyzePdfPages(pagesData, {
       ...DEFAULT_PDF_LAYOUT_CONFIG,
       ...options?.layoutConfig,
     });
 
-    if (layout.entries.length === 0) {
-      throw new Error('这是扫描版 PDF（没有文字层），暂不支持');
+    const readableEntries = layout.entries.filter((e) => !isStandalonePageMarker(e.text));
+    if (readableEntries.length === 0) {
+      throw new Error(NO_READABLE_TEXT_ERROR);
     }
 
     // 5. 构建章节与统一 ParsedBook
-    const rawChapters = buildChaptersFromEntries(layout.entries, outline, numPages, title);
+    const rawChapters = buildChaptersFromEntries(readableEntries, outline, numPages, title);
     const chapters: Chapter[] = rawChapters.map((rc, idx) => {
       const chapterId = `${bookId}:c${idx}`;
       const paragraphs: Paragraph[] = rc.paragraphs.map((text, pi) => ({

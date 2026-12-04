@@ -178,12 +178,20 @@ function hasPdfHeaderWithin1024(bytes: Uint8Array): boolean {
 export async function detectBookFormat(
   buffer: ArrayBuffer,
   fileName: string,
+  mimeType?: string,
 ): Promise<BookFormat> {
   const bytes = new Uint8Array(buffer);
+  const ext = getFileExtension(fileName);
+  const isDeclaredPdf = ext === 'pdf' || (mimeType ?? '').toLowerCase() === 'application/pdf';
 
   // 1. PDF（规范允许 %PDF- 出现在前 1024 字节内）
   if (hasPdfHeaderWithin1024(bytes)) {
     return 'pdf';
+  }
+
+  // 声明为 PDF（扩展名 .pdf/.PDF 或 MIME application/pdf）但无有效 PDF 头时，严禁回退按 TXT 解析
+  if (isDeclaredPdf) {
+    throw new Error('无效或损坏的 PDF 文件');
   }
 
   // 2. MOBI / AZW3（PDB 头部偏移 60 为 BOOKMOBI）
@@ -223,7 +231,6 @@ export async function detectBookFormat(
   }
 
   // 6. 扩展名明显是非文本格式时直接拒绝，不回退按 TXT 解析
-  const ext = getFileExtension(fileName);
   if (ext && REJECTED_NON_TEXT_EXTENSIONS.has(ext)) {
     throw new Error('暂不支持该格式');
   }
@@ -249,7 +256,7 @@ export async function parseBookFile(
     throw new Error('文件内容为空，无法导入');
   }
 
-  const format = await detectBookFormat(buffer, file.name);
+  const format = await detectBookFormat(buffer, file.name, file.type);
   assertFileSize(format, buffer.byteLength);
 
   switch (format) {

@@ -903,7 +903,9 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
               <BookLineArtIcon />
             </span>
             <span className="bs-empty-title">拖入电子书，或点击导入</span>
-            <span className="bs-empty-sub">支持 EPUB / TXT / FB2 / RTF / PDF，全部数据仅保存在本地</span>
+            <span className="bs-empty-sub">
+              支持 EPUB / TXT / FB2 / RTF 及文字版 PDF（提取正文重排，暂不支持扫描版与加密文件）
+            </span>
           </button>
         ) : (
           <>
@@ -1172,7 +1174,9 @@ export default function Bookshelf({ onOpen, onOpenVocab, onOpenBackup }: Props) 
               <BookLineArtIcon />
             </span>
             <div className="bs-drop-title">松开鼠标导入电子书</div>
-            <div className="bs-drop-sub">支持同时拖入多个 EPUB / TXT / FB2 / RTF / PDF 文件</div>
+            <div className="bs-drop-sub">
+              支持 EPUB / TXT / FB2 / RTF 及文字版 PDF（提取正文重排，暂不支持扫描版与加密文件）
+            </div>
           </div>
         </div>
       )}

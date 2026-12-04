@@ -261,7 +261,14 @@ test('PDF 端到端：代码生成极简文字版 PDF 可正常解析，扫描�
   const scannedBytes = buildMinimalPdf(['', '']);
   await assert.rejects(
     () => parseBookFile(new File([scannedBytes], 'scanned.pdf')),
-    /扫描版 PDF/,
+    /未提取到可读正文，可能是扫描件或文字编码不受支持/,
+  );
+
+  // 仅含独立页码标记（1 / - 2 - / Page 3 / 4/10）的扫描件也应判定为无可读正文
+  const onlyPageNumBytes = buildMinimalPdf(['1', '- 2 -', 'Page 3', '4/10']);
+  await assert.rejects(
+    () => parseBookFile(new File([onlyPageNumBytes], 'only-pagenums.pdf')),
+    /未提取到可读正文，可能是扫描件或文字编码不受支持/,
   );
 
   // 损坏 PDF
@@ -270,4 +277,58 @@ test('PDF 端到端：代码生成极简文字版 PDF 可正常解析，扫描�
     () => parseBookFile(new File([corruptBytes], 'broken.pdf')),
     /PDF 文件损坏或无法解析/,
   );
+});
+
+test('PDF 回归：合法短文本与仅非抽样页含正文的多页 PDF 不再误判为扫描版', async () => {
+  // 1. 单页短文本（仅 12 字符，远低于旧阈值 20）
+  const shortBytes = buildMinimalPdf(['Hello world.']);
+  const shortParsed = await parseBookFile(
+    new File([shortBytes], 'short.pdf', { type: 'application/pdf' }),
+  );
+  assert.equal(shortParsed.book.format, 'pdf');
+  assert.equal(shortParsed.chapters[0].paragraphs[0].text, 'Hello world.');
+
+  // 2. 10 页 PDF：抽样页为 1/3/5/7/9，仅非抽样页第 2 页有正文，其余页空白或仅含页码
+  const tenPages = ['1', 'Sparse content on page two.', '- 3 -', '', 'Page 5', '', '7/10', '', '', ''];
+  const sparseBytes = buildMinimalPdf(tenPages);
+  const sparseParsed = await parseBookFile(
+    new File([sparseBytes], 'sparse-10p.pdf', { type: 'application/pdf' }),
+  );
+  assert.equal(sparseParsed.book.format, 'pdf');
+  assert.ok(
+    sparseParsed.chapters.some((c) =>
+      c.paragraphs.some((p) => p.text.includes('Sparse content on page two.')),
+    ),
+  );
+});
+
+test('PDF 回归：无效 .pdf / .PDF 或 application/pdf 严禁回退 TXT，前 1024 字节偏移仍可识别', async () => {
+  const plainText = new TextEncoder().encode('This is actually plain text, not a PDF.');
+
+  // .pdf 扩展名无 %PDF-
+  await assert.rejects(
+    () => parseBookFile(new File([plainText], 'fake.pdf')),
+    /无效或损坏的 PDF 文件/,
+  );
+
+  // 大写 .PDF 扩展名无 %PDF-
+  await assert.rejects(
+    () => parseBookFile(new File([plainText], 'FAKE.PDF')),
+    /无效或损坏的 PDF 文件/,
+  );
+
+  // MIME 为 application/pdf（即便扩展名不是 .pdf）无 %PDF-
+  await assert.rejects(
+    () => parseBookFile(new File([plainText], 'fake.txt', { type: 'application/pdf' })),
+    /无效或损坏的 PDF 文件/,
+  );
+
+  // 前 1024 字节内非 0 偏移含 %PDF- 的合法 PDF 正常解析
+  const validPdf = buildMinimalPdf(['Offset PDF content here.']);
+  const prefixed = new Uint8Array(64 + validPdf.length);
+  prefixed.fill(0x20, 0, 64);
+  prefixed.set(validPdf, 64);
+  const offsetParsed = await parseBookFile(new File([prefixed], 'offset.pdf'));
+  assert.equal(offsetParsed.book.format, 'pdf');
+  assert.ok(offsetParsed.chapters[0].paragraphs[0].text.includes('Offset PDF content here.'));
 });
