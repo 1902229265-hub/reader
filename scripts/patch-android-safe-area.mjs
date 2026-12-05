@@ -6,12 +6,18 @@ export const START_MARKER = '// >>> BILINGUAL_READER_SAFE_AREA_PATCH_START';
 export const END_MARKER = '// <<< BILINGUAL_READER_SAFE_AREA_PATCH_END';
 export const CALL_START_MARKER = '// >>> BILINGUAL_READER_SAFE_AREA_CALL_START';
 export const CALL_END_MARKER = '// <<< BILINGUAL_READER_SAFE_AREA_CALL_END';
+export const WEBVIEW_CALL_START_MARKER = '// >>> BILINGUAL_READER_WEBVIEW_BRIDGE_CALL_START';
+export const WEBVIEW_CALL_END_MARKER = '// <<< BILINGUAL_READER_WEBVIEW_BRIDGE_CALL_END';
 
 export const REQUIRED_IMPORTS = [
   'android.content.res.Configuration',
   'android.graphics.Color',
+  'android.os.Build',
   'android.os.Bundle',
   'android.view.View',
+  'android.webkit.JavascriptInterface',
+  'android.webkit.WebView',
+  'androidx.core.graphics.ColorUtils',
   'androidx.core.graphics.Insets',
   'androidx.core.view.ViewCompat',
   'androidx.core.view.WindowInsetsCompat',
@@ -46,7 +52,7 @@ function maskKotlinCode(source) {
       continue;
     }
 
-    // 块注释 /* ... */（Kotlin 支持嵌套块注释）
+    // 块注释（Kotlin 支持嵌套块注释）
     if (c === '/' && next === '*') {
       let depth = 1;
       out[i] = ' ';
@@ -162,12 +168,26 @@ function findMatchingBrace(masked, openBraceIndex) {
   return -1;
 }
 
-function buildSafeAreaMethodLines(indent) {
+function buildSafeAreaAndBridgeLines(indent) {
   const i1 = indent;
   const i2 = `${indent}  `;
   const i3 = `${indent}    `;
   const i4 = `${indent}      `;
   return [
+    `${i1}private fun applySystemBarsAppearance(bgColor: Int) {`,
+    `${i2}val contentView = findViewById<View>(android.R.id.content) ?: return`,
+    `${i2}contentView.setBackgroundColor(bgColor)`,
+    ``,
+    `${i2}val isLightBackground = ColorUtils.calculateLuminance(bgColor) > 0.5`,
+    `${i2}val controller = WindowInsetsControllerCompat(window, window.decorView)`,
+    `${i2}controller.isAppearanceLightStatusBars = isLightBackground`,
+    `${i2}controller.isAppearanceLightNavigationBars = isLightBackground`,
+    ``,
+    `${i2}if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {`,
+    `${i3}window.isNavigationBarContrastEnforced = false`,
+    `${i2}}`,
+    `${i1}}`,
+    ``,
     `${i1}private fun applySystemBarSafeArea() {`,
     `${i2}val contentView = findViewById<View>(android.R.id.content) ?: return`,
     `${i2}val initialLeft = contentView.paddingLeft`,
@@ -177,13 +197,8 @@ function buildSafeAreaMethodLines(indent) {
     ``,
     `${i2}val nightModeFlags = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK`,
     `${i2}val isNightMode = nightModeFlags == Configuration.UI_MODE_NIGHT_YES`,
-    `${i2}contentView.setBackgroundColor(`,
-    `${i3}if (isNightMode) Color.parseColor("#181818") else Color.parseColor("#FAF8F5")`,
-    `${i2})`,
-    ``,
-    `${i2}val controller = WindowInsetsControllerCompat(window, window.decorView)`,
-    `${i2}controller.isAppearanceLightStatusBars = !isNightMode`,
-    `${i2}controller.isAppearanceLightNavigationBars = !isNightMode`,
+    `${i2}val initialBgColor = Color.parseColor(if (isNightMode) "#1C1915" else "#F4EFE6")`,
+    `${i2}applySystemBarsAppearance(initialBgColor)`,
     ``,
     `${i2}ViewCompat.setOnApplyWindowInsetsListener(contentView) { view, windowInsets ->`,
     `${i3}val safeInsets = windowInsets.getInsets(`,
@@ -216,10 +231,27 @@ function buildSafeAreaMethodLines(indent) {
     `${i3}})`,
     `${i2}}`,
     `${i1}}`,
+    ``,
+    `${i1}private inner class AndroidSystemBarsBridge {`,
+    `${i2}private val hexColorRegex = Regex("^#[0-9a-fA-F]{6}$")`,
+    ``,
+    `${i2}@JavascriptInterface`,
+    `${i2}fun setTheme(bgHex: String?) {`,
+    `${i3}if (bgHex == null || !hexColorRegex.matches(bgHex)) return`,
+    `${i3}val parsedColor = try {`,
+    `${i4}Color.parseColor(bgHex)`,
+    `${i3}} catch (_: IllegalArgumentException) {`,
+    `${i4}return`,
+    `${i3}}`,
+    `${i3}runOnUiThread {`,
+    `${i4}applySystemBarsAppearance(parsedColor)`,
+    `${i3}}`,
+    `${i2}}`,
+    `${i1}}`,
   ];
 }
 
-function buildInjectedMethodBlock(indent, includeOnCreate) {
+function buildInjectedMethodBlock(indent, includeOnCreate, includeOnWebViewCreate) {
   const lines = [`${indent}${START_MARKER}`];
   if (includeOnCreate) {
     lines.push(
@@ -230,7 +262,16 @@ function buildInjectedMethodBlock(indent, includeOnCreate) {
       ``,
     );
   }
-  lines.push(...buildSafeAreaMethodLines(indent));
+  if (includeOnWebViewCreate) {
+    lines.push(
+      `${indent}override fun onWebViewCreate(webView: WebView) {`,
+      `${indent}  super.onWebViewCreate(webView)`,
+      `${indent}  webView.addJavascriptInterface(AndroidSystemBarsBridge(), "AndroidSystemBars")`,
+      `${indent}}`,
+      ``,
+    );
+  }
+  lines.push(...buildSafeAreaAndBridgeLines(indent));
   lines.push(`${indent}${END_MARKER}`);
   return lines.join('\n');
 }
@@ -240,6 +281,14 @@ function buildInjectedCallBlock(indent) {
     `${indent}${CALL_START_MARKER}`,
     `${indent}applySystemBarSafeArea()`,
     `${indent}${CALL_END_MARKER}`,
+  ].join('\n');
+}
+
+function buildInjectedWebViewCallBlock(indent, webViewParamName) {
+  return [
+    `${indent}${WEBVIEW_CALL_START_MARKER}`,
+    `${indent}${webViewParamName}.addJavascriptInterface(AndroidSystemBarsBridge(), "AndroidSystemBars")`,
+    `${indent}${WEBVIEW_CALL_END_MARKER}`,
   ].join('\n');
 }
 
@@ -284,8 +333,11 @@ function verifyExistingPatchIntegrity(lfSource, maskedLf) {
   const endCount = countOccurrences(lfSource, END_MARKER);
   const callStartCount = countOccurrences(lfSource, CALL_START_MARKER);
   const callEndCount = countOccurrences(lfSource, CALL_END_MARKER);
+  const wvStartCount = countOccurrences(lfSource, WEBVIEW_CALL_START_MARKER);
+  const wvEndCount = countOccurrences(lfSource, WEBVIEW_CALL_END_MARKER);
 
-  const anyMarker = startCount + endCount + callStartCount + callEndCount > 0;
+  const anyMarker =
+    startCount + endCount + callStartCount + callEndCount + wvStartCount + wvEndCount > 0;
   if (!anyMarker) return 'unpatched';
 
   if (startCount !== 1 || endCount !== 1) {
@@ -312,9 +364,28 @@ function verifyExistingPatchIntegrity(lfSource, maskedLf) {
     }
   }
 
+  if (wvStartCount !== wvEndCount || wvStartCount > 1) {
+    throw new Error('检测到残缺或重复的 onWebViewCreate 调用补丁标记，拒绝覆盖原文件');
+  }
+  if (wvStartCount === 1) {
+    const wvStartIdx = lfSource.indexOf(WEBVIEW_CALL_START_MARKER);
+    const wvEndIdx = lfSource.indexOf(WEBVIEW_CALL_END_MARKER);
+    if (wvStartIdx >= wvEndIdx) {
+      throw new Error('onWebViewCreate 调用补丁标记顺序异常，拒绝覆盖原文件');
+    }
+    const wvSnippet = lfSource.slice(wvStartIdx, wvEndIdx);
+    if (!wvSnippet.includes('addJavascriptInterface(AndroidSystemBarsBridge(), "AndroidSystemBars")')) {
+      throw new Error('onWebViewCreate 调用补丁缺失桥接注册，拒绝覆盖原文件');
+    }
+  }
+
   const patchBlock = lfSource.slice(startIdx, endIdx);
   const requiredTokens = [
+    'private fun applySystemBarsAppearance(bgColor: Int)',
     'private fun applySystemBarSafeArea()',
+    'ColorUtils.calculateLuminance(bgColor)',
+    'Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q',
+    'window.isNavigationBarContrastEnforced = false',
     'initialLeft',
     'initialTop',
     'WindowInsetsCompat.Type.systemBars()',
@@ -322,6 +393,10 @@ function verifyExistingPatchIntegrity(lfSource, maskedLf) {
     'WindowInsetsCompat.Builder(windowInsets)',
     'Insets.NONE',
     'ViewCompat.requestApplyInsets',
+    'private inner class AndroidSystemBarsBridge',
+    '@JavascriptInterface',
+    'fun setTheme(bgHex: String?)',
+    'runOnUiThread',
   ];
   for (const token of requiredTokens) {
     if (!patchBlock.includes(token)) {
@@ -330,6 +405,11 @@ function verifyExistingPatchIntegrity(lfSource, maskedLf) {
   }
   if (patchBlock.includes('WindowInsetsCompat.CONSUMED')) {
     throw new Error('已有安全区补丁包含禁止的 WindowInsetsCompat.CONSUMED');
+  }
+  if (
+    !lfSource.includes('addJavascriptInterface(AndroidSystemBarsBridge(), "AndroidSystemBars")')
+  ) {
+    throw new Error('已有安全区补丁缺失 AndroidSystemBars 桥接注册');
   }
 
   const { missing } = analyzeImports(maskedLf);
@@ -341,7 +421,7 @@ function verifyExistingPatchIntegrity(lfSource, maskedLf) {
 }
 
 /**
- * 在内存中完成全部模板解析、import 去重与安全区注入，返回 { content, changed }。
+ * 在内存中完成全部模板解析、import 去重与安全区/主题桥接注入，返回 { content, changed }。
  * 若模板不受支持或存在残缺标记，抛出 Error，绝不写入任何文件。
  */
 export function patchMainActivitySource(originalSource) {
@@ -366,7 +446,6 @@ export function patchMainActivitySource(originalSource) {
   const classDeclStart = classMatch.index;
   const classDeclEnd = classDeclStart + classMatch[0].length;
 
-  // 查找紧随类声明之后的左花括号（允许换行）
   let cursor = classDeclEnd;
   while (cursor < maskedLf.length && /\s/.test(maskedLf[cursor])) {
     cursor++;
@@ -382,16 +461,27 @@ export function patchMainActivitySource(originalSource) {
     }
 
     const classBodyMasked = maskedLf.slice(classOpenBrace + 1, classCloseBrace);
-    const onCreateRegex = /\boverride\s+fun\s+onCreate\s*\(/g;
-    const onCreateMatches = Array.from(classBodyMasked.matchAll(onCreateRegex));
+    const onCreateMatches = Array.from(
+      classBodyMasked.matchAll(/\boverride\s+fun\s+onCreate\s*\(/g),
+    );
     if (onCreateMatches.length > 1) {
       throw new Error('MainActivity 中存在多个 onCreate 声明，拒绝修改');
     }
 
+    const onWebViewMatches = Array.from(
+      classBodyMasked.matchAll(
+        /\boverride\s+fun\s+onWebViewCreate\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*WebView\s*\)/g,
+      ),
+    );
+    if (onWebViewMatches.length > 1) {
+      throw new Error('MainActivity 中存在多个 onWebViewCreate 声明，拒绝修改');
+    }
+
+    const insertions = [];
+
+    // 1. 若已有 onCreate，安全合并
     if (onCreateMatches.length === 1) {
-      // 已有 onCreate：安全合并，保留原调用顺序，在 super.onCreate(...) 后插入调用
-      const onCreateLocalStart = onCreateMatches[0].index;
-      const onCreateAbsStart = classOpenBrace + 1 + onCreateLocalStart;
+      const onCreateAbsStart = classOpenBrace + 1 + onCreateMatches[0].index;
       const onCreateOpenBrace = maskedLf.indexOf('{', onCreateAbsStart);
       if (onCreateOpenBrace === -1 || onCreateOpenBrace >= classCloseBrace) {
         throw new Error('无法定位 onCreate 函数体左花括号，拒绝修改');
@@ -416,37 +506,82 @@ export function patchMainActivitySource(originalSource) {
       const superLineStart = lfSource.lastIndexOf('\n', superAbsStart) + 1;
       const superIndentMatch = /^[ \t]*/.exec(lfSource.slice(superLineStart, superAbsStart));
       const callIndent = superIndentMatch ? superIndentMatch[0] : '    ';
-
-      // 找到 super.onCreate 所在行末尾（包含可选分号/行尾注释）
       let superLineEnd = lfSource.indexOf('\n', superAbsEnd);
       if (superLineEnd === -1) superLineEnd = onCreateCloseBrace;
 
-      const callBlock = `\n${buildInjectedCallBlock(callIndent)}`;
-      const methodBlock = `\n${buildInjectedMethodBlock('  ', false)}\n`;
+      insertions.push({
+        pos: superLineEnd,
+        text: `\n${buildInjectedCallBlock(callIndent)}`,
+      });
+    }
 
-      // 从后往前插入，保持前序偏移量不变
-      patchedLf =
-        patchedLf.slice(0, classCloseBrace) + methodBlock + patchedLf.slice(classCloseBrace);
-      patchedLf = patchedLf.slice(0, superLineEnd) + callBlock + patchedLf.slice(superLineEnd);
-    } else {
-      // 类有花括号体但无 onCreate：注入完整 onCreate + applySystemBarSafeArea
-      const innerContent = lfSource.slice(classOpenBrace + 1, classCloseBrace);
-      const methodBlock = buildInjectedMethodBlock('  ', true);
-      if (innerContent.trim().length === 0) {
-        patchedLf =
-          patchedLf.slice(0, classOpenBrace + 1) +
-          `\n${methodBlock}\n` +
-          patchedLf.slice(classCloseBrace);
+    // 2. 若已有 onWebViewCreate，安全合并
+    if (onWebViewMatches.length === 1) {
+      const webViewParam = onWebViewMatches[0][1];
+      const wvAbsStart = classOpenBrace + 1 + onWebViewMatches[0].index;
+      const wvOpenBrace = maskedLf.indexOf('{', wvAbsStart);
+      if (wvOpenBrace === -1 || wvOpenBrace >= classCloseBrace) {
+        throw new Error('无法定位 onWebViewCreate 函数体左花括号，拒绝修改');
+      }
+      const wvCloseBrace = findMatchingBrace(maskedLf, wvOpenBrace);
+      if (wvCloseBrace === -1 || wvCloseBrace >= classCloseBrace) {
+        throw new Error('onWebViewCreate 函数体花括号不配对，拒绝修改');
+      }
+
+      const wvBodyMasked = maskedLf.slice(wvOpenBrace + 1, wvCloseBrace);
+      const superWvMatches = Array.from(
+        wvBodyMasked.matchAll(/\bsuper\s*\.\s*onWebViewCreate\s*\([^)]*\)/g),
+      );
+      if (superWvMatches.length > 1) {
+        throw new Error(
+          `onWebViewCreate 中 super.onWebViewCreate 调用数量异常（${superWvMatches.length}），拒绝修改`,
+        );
+      }
+
+      if (superWvMatches.length === 1) {
+        const superAbsStart = wvOpenBrace + 1 + superWvMatches[0].index;
+        const superAbsEnd = superAbsStart + superWvMatches[0][0].length;
+        const superLineStart = lfSource.lastIndexOf('\n', superAbsStart) + 1;
+        const superIndentMatch = /^[ \t]*/.exec(lfSource.slice(superLineStart, superAbsStart));
+        const callIndent = superIndentMatch ? superIndentMatch[0] : '    ';
+        let superLineEnd = lfSource.indexOf('\n', superAbsEnd);
+        if (superLineEnd === -1) superLineEnd = wvCloseBrace;
+        insertions.push({
+          pos: superLineEnd,
+          text: `\n${buildInjectedWebViewCallBlock(callIndent, webViewParam)}`,
+        });
       } else {
-        patchedLf =
-          patchedLf.slice(0, classCloseBrace) +
-          `\n${methodBlock}\n` +
-          patchedLf.slice(classCloseBrace);
+        insertions.push({
+          pos: wvOpenBrace + 1,
+          text: `\n${buildInjectedWebViewCallBlock('    ', webViewParam)}`,
+        });
+      }
+    }
+
+    // 3. 在类末尾注入辅助方法与缺失的 override
+    const includeOnCreate = onCreateMatches.length === 0;
+    const includeOnWebViewCreate = onWebViewMatches.length === 0;
+    const methodBlock = buildInjectedMethodBlock('  ', includeOnCreate, includeOnWebViewCreate);
+    const innerContent = lfSource.slice(classOpenBrace + 1, classCloseBrace);
+    if (innerContent.trim().length === 0) {
+      patchedLf =
+        patchedLf.slice(0, classOpenBrace + 1) +
+        `\n${methodBlock}\n` +
+        patchedLf.slice(classCloseBrace);
+    } else {
+      insertions.push({
+        pos: classCloseBrace,
+        text: `\n${methodBlock}\n`,
+      });
+      // 按偏移量从大到小应用插入，避免前序插入影响后续索引
+      insertions.sort((a, b) => b.pos - a.pos);
+      for (const ins of insertions) {
+        patchedLf = patchedLf.slice(0, ins.pos) + ins.text + patchedLf.slice(ins.pos);
       }
     }
   } else {
     // 无花括号体的单行声明，例如 `class MainActivity : TauriActivity()`
-    const methodBlock = buildInjectedMethodBlock('  ', true);
+    const methodBlock = buildInjectedMethodBlock('  ', true, true);
     const trimmedDeclEnd = lfSource.slice(0, classDeclEnd).trimEnd().length;
     patchedLf =
       patchedLf.slice(0, trimmedDeclEnd) +
@@ -530,8 +665,8 @@ if (isDirectRun()) {
     const { filePath, changed } = patchAndroidSafeArea(customRoot);
     console.log(
       changed
-        ? `[patch-android-safe-area] 已成功注入安全区适配：${filePath}`
-        : `[patch-android-safe-area] 已存在完整安全区补丁（幂等跳过）：${filePath}`,
+        ? `[patch-android-safe-area] 已成功注入安全区与主题同步桥接：${filePath}`
+        : `[patch-android-safe-area] 已存在完整安全区与主题同步补丁（幂等跳过）：${filePath}`,
     );
   } catch (err) {
     console.error(

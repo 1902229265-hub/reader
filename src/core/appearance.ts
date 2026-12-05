@@ -1,3 +1,5 @@
+import { scheduleAndroidSystemBarsSync } from './androidSystemBars';
+
 export type AppearanceMode = 'light' | 'dark';
 
 export const APPEARANCE_STORAGE_KEY = 'app-appearance';
@@ -22,6 +24,7 @@ export function getAppearance(): AppearanceMode {
 
 export function applyAppearance(mode: AppearanceMode): void {
   document.documentElement.setAttribute('data-appearance', mode);
+  scheduleAndroidSystemBarsSync();
 }
 
 export function setAppearance(mode: AppearanceMode): void {

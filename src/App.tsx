@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { scheduleAndroidSystemBarsSync } from './core/androidSystemBars';
 import { requestPersistentStorage } from './core/db';
 import { recoverStalePdfImports } from './core/library';
 import type { Book } from './core/types';
@@ -7,6 +8,7 @@ import BookOpenTransition, { type BookTransitionPayload } from './library/BookOp
 import Bookshelf from './library/Bookshelf';
 import type { BookOpenRect } from './library/coverTheme';
 import ContinuousReader from './reader/ContinuousReader';
+import { useReaderSettings } from './reader/useReaderSettings';
 import VocabBook from './vocab/VocabBook';
 
 type AppView =
@@ -20,6 +22,7 @@ export default function App() {
   const [transition, setTransition] = useState<BookTransitionPayload | null>(null);
   const transitionLockRef = useRef(false);
   const transitionRef = useRef<BookTransitionPayload | null>(null);
+  const readerTheme = useReaderSettings((s) => s.theme);
 
   useEffect(() => {
     void requestPersistentStorage();
@@ -30,6 +33,27 @@ export default function App() {
       .catch((err) => {
         console.error('[pdf-recovery] 启动恢复检查失败：', err);
       });
+  }, []);
+
+  // 启动完成、视图切换（书架/阅读器/生词本/备份）或阅读器主题变化后同步 Android 系统栏
+  useEffect(() => {
+    return scheduleAndroidSystemBarsSync();
+  }, [view.name, readerTheme]);
+
+  // 系统深浅色变化时同步一次系统栏（以当前 DOM 实际背景色为准）
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mql = window.matchMedia('(prefers-color-scheme: dark)');
+    let cancelRaf: (() => void) | null = null;
+    const handleChange = () => {
+      cancelRaf?.();
+      cancelRaf = scheduleAndroidSystemBarsSync();
+    };
+    mql.addEventListener('change', handleChange);
+    return () => {
+      mql.removeEventListener('change', handleChange);
+      cancelRaf?.();
+    };
   }, []);
 
   const handleOpenBook = useCallback((book: Book, rect?: BookOpenRect) => {

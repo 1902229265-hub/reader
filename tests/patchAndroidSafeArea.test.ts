@@ -9,6 +9,7 @@ import {
   END_MARKER,
   REQUIRED_IMPORTS,
   START_MARKER,
+  WEBVIEW_CALL_START_MARKER,
   patchAndroidSafeArea,
   patchMainActivitySource,
 } from '../scripts/patch-android-safe-area.mjs';
@@ -44,8 +45,19 @@ function assertSafeAreaLogicInvariants(content: string): void {
   assert.ok(content.includes('contentView.isAttachedToWindow'));
   assert.ok(content.includes('ViewCompat.requestApplyInsets'));
   assert.ok(content.includes('Configuration.UI_MODE_NIGHT_MASK'));
+  assert.ok(content.includes('ColorUtils.calculateLuminance(bgColor)'));
   assert.ok(content.includes('isAppearanceLightStatusBars'));
   assert.ok(content.includes('isAppearanceLightNavigationBars'));
+  assert.ok(content.includes('Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q'));
+  assert.ok(content.includes('window.isNavigationBarContrastEnforced = false'));
+  assert.ok(content.includes('private inner class AndroidSystemBarsBridge'));
+  assert.ok(content.includes('@JavascriptInterface'));
+  assert.ok(content.includes('fun setTheme(bgHex: String?)'));
+  assert.ok(content.includes('Regex("^#[0-9a-fA-F]{6}$")'));
+  assert.ok(content.includes('runOnUiThread'));
+  assert.ok(
+    content.includes('addJavascriptInterface(AndroidSystemBarsBridge(), "AndroidSystemBars")'),
+  );
   assert.ok(
     !content.includes('WindowInsetsCompat.CONSUMED'),
     '禁止返回 WindowInsetsCompat.CONSUMED，以免破坏 IME 软键盘 Insets',
@@ -237,4 +249,63 @@ test('7. 异常场景（缺失文件、多文件、非法模板、残缺标记�
   // 7e. 标记完整但缺失关键逻辑（防止半截补丁被误判幂等通过）
   const brokenPatchSrc = `package com.a\nclass MainActivity : TauriActivity() {\n  ${START_MARKER}\n  // broken\n  ${END_MARKER}\n}\n`;
   assert.throws(() => patchMainActivitySource(brokenPatchSrc), /缺少关键逻辑/);
+
+  // 7f. 残缺的 onWebViewCreate 桥接标记必须报错且不修改原文件
+  const brokenWvDir = makeTempDir('patch-safe-area-broken-wv-');
+  try {
+    const brokenWvSrc = `package com.a\nclass MainActivity : TauriActivity() {\n  ${WEBVIEW_CALL_START_MARKER}\n}\n`;
+    const filePath = writeNestedMainActivity(brokenWvDir, ['com', 'a'], brokenWvSrc);
+    assert.throws(() => patchAndroidSafeArea(brokenWvDir), /残缺或重复/);
+    assert.equal(fs.readFileSync(filePath, 'utf8'), brokenWvSrc);
+  } finally {
+    fs.rmSync(brokenWvDir, { recursive: true, force: true });
+  }
+});
+
+test('8. 已存在 onWebViewCreate 时安全合并且保留原逻辑，不重复声明 override', () => {
+  const withWebViewCreate = [
+    'package com.bilingual.reader.debug',
+    '',
+    'import android.os.Bundle',
+    'import android.webkit.WebView',
+    'import androidx.activity.enableEdgeToEdge',
+    '',
+    'class MainActivity : TauriActivity() {',
+    '  override fun onCreate(savedInstanceState: Bundle?) {',
+    '    enableEdgeToEdge()',
+    '    super.onCreate(savedInstanceState)',
+    '  }',
+    '',
+    '  override fun onWebViewCreate(customWebView: WebView) {',
+    '    super.onWebViewCreate(customWebView)',
+    '    customWebView.settings.builtInZoomControls = false',
+    '  }',
+    '}',
+    '',
+  ].join('\n');
+
+  const { content, changed } = patchMainActivitySource(withWebViewCreate);
+  assert.equal(changed, true);
+  assert.equal(content.match(/override fun onWebViewCreate\(/g)?.length, 1);
+  assert.equal(content.match(/super\.onWebViewCreate\(/g)?.length, 1);
+  assert.ok(content.includes(WEBVIEW_CALL_START_MARKER));
+  assert.ok(
+    content.includes(
+      'customWebView.addJavascriptInterface(AndroidSystemBarsBridge(), "AndroidSystemBars")',
+    ),
+  );
+  assert.ok(content.includes('customWebView.settings.builtInZoomControls = false'));
+
+  // 合并顺序：super.onWebViewCreate -> addJavascriptInterface -> 原有后续代码
+  const idxSuper = content.indexOf('super.onWebViewCreate(customWebView)');
+  const idxBridge = content.indexOf('customWebView.addJavascriptInterface(');
+  const idxExisting = content.indexOf('customWebView.settings.builtInZoomControls = false');
+  assert.ok(idxSuper > 0 && idxBridge > idxSuper && idxExisting > idxBridge);
+
+  assertSafeAreaLogicInvariants(content);
+
+  // 合并后的结果再次执行必须幂等
+  const second = patchMainActivitySource(content);
+  assert.equal(second.changed, false);
+  assert.equal(second.content, content);
 });
