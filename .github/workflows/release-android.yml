@@ -1,0 +1,618 @@
+name: Release Android Signed APK (ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Target Git tag to build and attach (e.g. v0.1.3)'
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: release-android-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '22'
+  JAVA_VERSION: '17'
+  ANDROID_PLATFORM_PRIMARY: 'android-36'
+  ANDROID_PLATFORM_COMPAT: 'android-35'
+  ANDROID_BUILD_TOOLS_VERSION: '35.0.0'
+  ANDROID_NDK_VERSION: '27.2.12479018'
+  ANDROID_RELEASE_IDENTIFIER: 'com.bilingual.reader'
+
+jobs:
+  build-and-sign-android-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.precheck.outputs.expected_version }}
+      apk_filename: ${{ steps.verify_signed.outputs.apk_filename }}
+      sha256_filename: ${{ steps.verify_signed.outputs.sha256_filename }}
+
+    steps:
+      - name: Precheck tag format, versionCode range, secrets and cert variable
+        id: precheck
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          # 禁止非法前导零的严格 SemVer Tag（如 v0.1.3）
+          if [[ ! "${INPUT_TAG}" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid release_tag '${INPUT_TAG}'. Expected strict SemVer tag like v0.1.3 without leading zeros."
+            exit 1
+          fi
+
+          MAJOR="${BASH_REMATCH[1]}"
+          MINOR="${BASH_REMATCH[2]}"
+          PATCH="${BASH_REMATCH[3]}"
+          EXPECTED_VERSION="${MAJOR}.${MINOR}.${PATCH}"
+          EXPECTED_VCODE=$(( MAJOR * 1000000 + MINOR * 1000 + PATCH ))
+
+          if (( EXPECTED_VCODE < 1 || EXPECTED_VCODE > 2100000000 )); then
+            echo "::error::Computed Android versionCode (${EXPECTED_VCODE}) is out of valid range (1..2100000000)."
+            exit 1
+          fi
+
+          missing=()
+          [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] || missing+=("secret:ANDROID_KEYSTORE_BASE64")
+          [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] || missing+=("secret:ANDROID_KEYSTORE_PASSWORD")
+          [ -n "${ANDROID_KEY_ALIAS:-}" ] || missing+=("secret:ANDROID_KEY_ALIAS")
+          [ -n "${ANDROID_KEY_PASSWORD:-}" ] || missing+=("secret:ANDROID_KEY_PASSWORD")
+          [ -n "${ANDROID_CERT_SHA256:-}" ] || missing+=("var:ANDROID_CERT_SHA256")
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "::error::Missing required signing configuration: ${missing[*]}"
+            exit 1
+          fi
+
+          echo "expected_version=${EXPECTED_VERSION}" >> "${GITHUB_OUTPUT}"
+          echo "expected_vcode=${EXPECTED_VCODE}" >> "${GITHUB_OUTPUT}"
+          echo "Precheck passed: tag=${INPUT_TAG}, version=${EXPECTED_VERSION}, versionCode=${EXPECTED_VCODE}"
+
+      - name: Verify tag commit belongs to trusted master history
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          STATUS=$(gh api "repos/${REPO}/compare/master...${INPUT_TAG}" --jq '.status')
+          AHEAD_BY=$(gh api "repos/${REPO}/compare/master...${INPUT_TAG}" --jq '.ahead_by')
+          echo "Tag compare against master: status=${STATUS}, ahead_by=${AHEAD_BY}"
+          if [ "${AHEAD_BY}" != "0" ] || { [ "${STATUS}" != "behind" ] && [ "${STATUS}" != "identical" ]; }; then
+            echo "::error::Tag '${INPUT_TAG}' is not part of trusted master history (status=${STATUS}, ahead_by=${AHEAD_BY})."
+            exit 1
+          fi
+
+      - name: Checkout exact release tag
+        uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.release_tag }}
+          persist-credentials: false
+
+      - name: Verify version consistency across all root manifests
+        shell: bash
+        env:
+          EXPECTED_VERSION: ${{ steps.precheck.outputs.expected_version }}
+          EXPECTED_VCODE: ${{ steps.precheck.outputs.expected_vcode }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re, sys
+
+          expected_ver = os.environ['EXPECTED_VERSION']
+          expected_vcode = int(os.environ['EXPECTED_VCODE'])
+          expected_id = os.environ['ANDROID_RELEASE_IDENTIFIER']
+
+          # 1. package.json
+          with open('package.json', encoding='utf-8') as f:
+              pkg = json.load(f)
+          if pkg.get('version') != expected_ver:
+              sys.exit(f"package.json version mismatch: {pkg.get('version')} != {expected_ver}")
+
+          # 2. package-lock.json
+          if os.path.exists('package-lock.json'):
+              with open('package-lock.json', encoding='utf-8') as f:
+                  lock = json.load(f)
+              if lock.get('version') != expected_ver:
+                  sys.exit(f"package-lock.json top-level version mismatch: {lock.get('version')} != {expected_ver}")
+              root_pkg = lock.get('packages', {}).get('', {})
+              if root_pkg.get('version') != expected_ver:
+                  sys.exit(f"package-lock.json packages[''].version mismatch: {root_pkg.get('version')} != {expected_ver}")
+
+          # 3. src-tauri/tauri.conf.json
+          with open('src-tauri/tauri.conf.json', encoding='utf-8') as f:
+              tauri_conf = json.load(f)
+          if tauri_conf.get('version') != expected_ver:
+              sys.exit(f"src-tauri/tauri.conf.json version mismatch: {tauri_conf.get('version')} != {expected_ver}")
+          if tauri_conf.get('identifier') != expected_id:
+              sys.exit(f"src-tauri/tauri.conf.json identifier mismatch: {tauri_conf.get('identifier')} != {expected_id}")
+          custom_vcode = tauri_conf.get('bundle', {}).get('android', {}).get('versionCode')
+          if custom_vcode is not None and int(custom_vcode) != expected_vcode:
+              sys.exit(f"tauri.conf.json bundle.android.versionCode mismatch: {custom_vcode} != {expected_vcode}")
+
+          # 4. src-tauri/Cargo.toml
+          with open('src-tauri/Cargo.toml', encoding='utf-8') as f:
+              cargo_toml = f.read()
+          m_pkg = re.search(r'(?ms)^\[package\]\s*(.*?)(?:^\[|\Z)', cargo_toml)
+          if not m_pkg:
+              sys.exit('Missing [package] section in src-tauri/Cargo.toml')
+          m_ver = re.search(r'(?m)^version\s*=\s*"([^"]+)"', m_pkg.group(1))
+          if not m_ver or m_ver.group(1) != expected_ver:
+              sys.exit(f"src-tauri/Cargo.toml version mismatch: {m_ver.group(1) if m_ver else None} != {expected_ver}")
+
+          # 5. src-tauri/Cargo.lock (if present)
+          if os.path.exists('src-tauri/Cargo.lock'):
+              with open('src-tauri/Cargo.lock', encoding='utf-8') as f:
+                  cargo_lock = f.read()
+              m_lock = re.search(
+                  r'(?ms)^\[\[package\]\]\s*\nname\s*=\s*"bilingual-reader"\s*\nversion\s*=\s*"([^"]+)"',
+                  cargo_lock,
+              )
+              if not m_lock or m_lock.group(1) != expected_ver:
+                  sys.exit(f"src-tauri/Cargo.lock root crate version mismatch: {m_lock.group(1) if m_lock else None} != {expected_ver}")
+
+          print(f"All manifest versions verified: {expected_ver} (identifier={expected_id}, versionCode={expected_vcode})")
+          PY
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Setup Rust toolchain (with aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Setup Android SDK, Build-Tools and NDK (pinned versions)
+        uses: android-actions/setup-android@v3
+        with:
+          packages: >-
+            platform-tools
+            platforms;${{ env.ANDROID_PLATFORM_PRIMARY }}
+            platforms;${{ env.ANDROID_PLATFORM_COMPAT }}
+            build-tools;${{ env.ANDROID_BUILD_TOOLS_VERSION }}
+            ndk;${{ env.ANDROID_NDK_VERSION }}
+
+      - name: Export and verify Android toolchain paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_HOME:-}" ] || [ ! -d "${ANDROID_HOME}" ]; then
+            echo "::error::ANDROID_HOME is not set or does not exist"
+            exit 1
+          fi
+
+          NDK_DIR="${ANDROID_HOME}/ndk/${ANDROID_NDK_VERSION}"
+          BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS_VERSION}"
+
+          if [ ! -d "${NDK_DIR}" ]; then
+            echo "::error::Expected NDK directory not found: ${NDK_DIR}"
+            exit 1
+          fi
+          for tool in apksigner aapt2 zipalign; do
+            if [ ! -x "${BUILD_TOOLS_DIR}/${tool}" ]; then
+              echo "::error::Expected ${tool} not found in: ${BUILD_TOOLS_DIR}"
+              exit 1
+            fi
+          done
+
+          {
+            echo "ANDROID_HOME=${ANDROID_HOME}"
+            echo "NDK_HOME=${NDK_DIR}"
+            echo "ANDROID_NDK_HOME=${NDK_DIR}"
+            echo "BUILD_TOOLS_DIR=${BUILD_TOOLS_DIR}"
+          } >> "${GITHUB_ENV}"
+          echo "${BUILD_TOOLS_DIR}" >> "${GITHUB_PATH}"
+
+          echo "Node: $(node -v)"
+          echo "Rust: $(rustc --version)"
+          echo "Java: $(java -version 2>&1 | head -n 1)"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Initialize Android project (release identifier)
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --no-install tauri android init --ci --skip-targets-install
+
+      - name: Patch Android MainActivity for native safe-area and theme sync
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/patch-android-safe-area.mjs
+          echo "=== Patched MainActivity.kt ==="
+          find src-tauri/gen/android/app/src/main/java -type f -name 'MainActivity.kt' -exec cat {} +
+
+      - name: Build unsigned ARM64 release APK
+        id: build_unsigned
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx --no-install tauri android build \
+            --ci \
+            --apk \
+            --split-per-abi \
+            --target aarch64
+
+          # 1. 确认未生成任何 AAB
+          if [ -d "src-tauri/gen/android/app/build/outputs" ]; then
+            mapfile -t AABS < <(find src-tauri/gen/android/app/build/outputs -type f -name '*.aab' | sort)
+            if [ "${#AABS[@]}" -gt 0 ]; then
+              echo "::error::Unexpected AAB output(s) found:"
+              printf '  %s\n' "${AABS[@]}"
+              exit 1
+            fi
+          fi
+
+          # 2. 精确定位唯一 Release APK
+          mapfile -t APKS < <(find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' | sort)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 release APK under build/outputs/apk, found ${#APKS[@]}:"
+            printf '  %s\n' "${APKS[@]}"
+            exit 1
+          fi
+          RAW_APK="${APKS[0]}"
+          echo "Located raw APK: ${RAW_APK}"
+
+          # 3. 确认原始 APK 是有效 ZIP
+          unzip -tq "${RAW_APK}"
+
+          # 4. 严格未签名预检：若已签名立即失败；若失败必须为明确的未签名原因
+          set +e
+          VERIFY_OUT=$("${BUILD_TOOLS_DIR}/apksigner" verify --verbose "${RAW_APK}" 2>&1)
+          VERIFY_RC=$?
+          set -e
+          if [ "${VERIFY_RC}" -eq 0 ]; then
+            echo "::error::Raw Gradle APK is already signed; refusing to re-sign."
+            echo "${VERIFY_OUT}"
+            exit 1
+          fi
+          if ! printf '%s\n' "${VERIFY_OUT}" | grep -Eqi 'No JAR signatures|Missing META-INF|no signers|not signed'; then
+            echo "::error::Raw APK failed apksigner verify for an unexpected reason (not a clean unsigned APK):"
+            echo "${VERIFY_OUT}"
+            exit 1
+          fi
+          echo "Unsigned precheck passed (valid ZIP, explicitly unsigned)."
+
+          echo "raw_apk=${RAW_APK}" >> "${GITHUB_OUTPUT}"
+
+      - name: Zipalign and sign release APK
+        id: sign_apk
+        shell: bash
+        env:
+          RAW_APK: ${{ steps.build_unsigned.outputs.raw_apk }}
+          EXPECTED_VERSION: ${{ steps.precheck.outputs.expected_version }}
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set +x
+          set -euo pipefail
+
+          OUT_DIR="${RUNNER_TEMP}/release-apk-out"
+          mkdir -p "${OUT_DIR}"
+          KEYSTORE_PATH="${RUNNER_TEMP}/release-keystore.p12"
+          ALIGNED_APK="${RUNNER_TEMP}/aligned-unsigned.apk"
+          APK_FILENAME="Bilingual.Reader_${EXPECTED_VERSION}_arm64.apk"
+          SIGNED_APK="${OUT_DIR}/${APK_FILENAME}"
+
+          umask 077
+          printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+          chmod 600 "${KEYSTORE_PATH}"
+
+          # 先 zipalign 对齐并验证
+          "${BUILD_TOOLS_DIR}/zipalign" -p -f -v 4 "${RAW_APK}" "${ALIGNED_APK}" >/dev/null
+          "${BUILD_TOOLS_DIR}/zipalign" -c -v 4 "${ALIGNED_APK}" >/dev/null
+
+          # 再通过环境变量传密执行 apksigner 正式签名
+          "${BUILD_TOOLS_DIR}/apksigner" sign \
+            --ks "${KEYSTORE_PATH}" \
+            --ks-type pkcs12 \
+            --ks-key-alias "${ANDROID_KEY_ALIAS}" \
+            --ks-pass env:ANDROID_KEYSTORE_PASSWORD \
+            --key-pass env:ANDROID_KEY_PASSWORD \
+            --out "${SIGNED_APK}" \
+            "${ALIGNED_APK}"
+
+          echo "out_dir=${OUT_DIR}" >> "${GITHUB_OUTPUT}"
+          echo "apk_filename=${APK_FILENAME}" >> "${GITHUB_OUTPUT}"
+          echo "signed_apk=${SIGNED_APK}" >> "${GITHUB_OUTPUT}"
+
+      - name: Cleanup temporary keystore and intermediate APKs
+        if: always()
+        shell: bash
+        run: |
+          set +x
+          rm -f "${RUNNER_TEMP}/release-keystore.p12" "${RUNNER_TEMP}/aligned-unsigned.apk"
+
+      - name: Verify signed APK alignment, cert fingerprint, metadata and ABI
+        id: verify_signed
+        shell: bash
+        env:
+          OUT_DIR: ${{ steps.sign_apk.outputs.out_dir }}
+          APK_FILENAME: ${{ steps.sign_apk.outputs.apk_filename }}
+          SIGNED_APK: ${{ steps.sign_apk.outputs.signed_apk }}
+          EXPECTED_VERSION: ${{ steps.precheck.outputs.expected_version }}
+          EXPECTED_VCODE: ${{ steps.precheck.outputs.expected_vcode }}
+          EXPECTED_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+
+          # 1. 最终 APK 再次校验 4-byte 对齐
+          "${BUILD_TOOLS_DIR}/zipalign" -c -v 4 "${SIGNED_APK}" >/dev/null
+
+          # 2. 强验正式签名并校验唯一签名者、非 Debug 证书及 SHA-256 指纹
+          echo "=== apksigner verify ==="
+          VERIFY_OUT=$("${BUILD_TOOLS_DIR}/apksigner" verify --verbose --print-certs "${SIGNED_APK}")
+          echo "${VERIFY_OUT}"
+
+          if printf '%s\n' "${VERIFY_OUT}" | grep -q 'Signer #2'; then
+            echo "::error::Expected exactly 1 signer, found multiple signers."
+            exit 1
+          fi
+
+          CERT_DN=$(printf '%s\n' "${VERIFY_OUT}" | grep -m1 'Signer #1 certificate DN:' || true)
+          if [ -z "${CERT_DN}" ]; then
+            echo "::error::Missing Signer #1 certificate DN in apksigner output."
+            exit 1
+          fi
+          if printf '%s\n' "${CERT_DN}" | grep -qi 'CN=Android Debug'; then
+            echo "::error::APK is signed with an Android Debug certificate!"
+            exit 1
+          fi
+
+          ACTUAL_SHA256=$(printf '%s\n' "${VERIFY_OUT}" | sed -nE 's/^Signer #1 certificate SHA-256 digest:[[:space:]]*([0-9a-fA-F:[:space:]]+)$/\1/p' | head -n1 | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+          NORM_EXPECTED_SHA256=$(printf '%s' "${EXPECTED_CERT_SHA256}" | tr -d ':[:space:]' | tr '[:upper:]' '[:lower:]')
+
+          if [ -z "${ACTUAL_SHA256}" ] || [ "${ACTUAL_SHA256}" != "${NORM_EXPECTED_SHA256}" ]; then
+            echo "::error::Certificate SHA-256 mismatch: actual='${ACTUAL_SHA256}', expected='${NORM_EXPECTED_SHA256}'"
+            exit 1
+          fi
+          echo "Certificate SHA-256 verified: ${ACTUAL_SHA256}"
+
+          # 3. 校验包名、versionName、versionCode
+          echo "=== aapt2 dump badging ==="
+          BADGING=$("${BUILD_TOOLS_DIR}/aapt2" dump badging "${SIGNED_APK}")
+          PKG_LINE=$(printf '%s\n' "${BADGING}" | grep -m1 '^package: ')
+          echo "${PKG_LINE}"
+
+          ACTUAL_PKG=$(printf '%s\n' "${PKG_LINE}" | sed -nE "s/^package:[[:space:]]+name='([^']*)'.*/\1/p")
+          ACTUAL_VCODE=$(printf '%s\n' "${PKG_LINE}" | sed -nE "s/.*[[:space:]]versionCode='([^']*)'.*/\1/p")
+          ACTUAL_VNAME=$(printf '%s\n' "${PKG_LINE}" | sed -nE "s/.*[[:space:]]versionName='([^']*)'.*/\1/p")
+
+          echo "Package Name : ${ACTUAL_PKG}"
+          echo "Version Name : ${ACTUAL_VNAME}"
+          echo "Version Code : ${ACTUAL_VCODE}"
+
+          if [ "${ACTUAL_PKG}" != "${ANDROID_RELEASE_IDENTIFIER}" ]; then
+            echo "::error::Package name mismatch: expected '${ANDROID_RELEASE_IDENTIFIER}', got '${ACTUAL_PKG}'"
+            exit 1
+          fi
+          if [ "${ACTUAL_VNAME}" != "${EXPECTED_VERSION}" ]; then
+            echo "::error::versionName mismatch: expected '${EXPECTED_VERSION}', got '${ACTUAL_VNAME}'"
+            exit 1
+          fi
+          if [ "${ACTUAL_VCODE}" != "${EXPECTED_VCODE}" ]; then
+            echo "::error::versionCode mismatch: expected '${EXPECTED_VCODE}', got '${ACTUAL_VCODE}'"
+            exit 1
+          fi
+
+          # 4. 校验原生库仅含 arm64-v8a
+          mapfile -t ABIS < <(unzip -Z1 "${SIGNED_APK}" | grep -E '^lib/[^/]+/.+\.so$' | cut -d/ -f2 | sort -u)
+          echo "Found native ABIs: ${ABIS[*]:-<none>}"
+          if [ "${#ABIS[@]}" -ne 1 ] || [ "${ABIS[0]}" != "arm64-v8a" ]; then
+            echo "::error::Expected only 'arm64-v8a' native library, found: ${ABIS[*]:-<none>}"
+            exit 1
+          fi
+
+          # 5. 生成纯文件名 SHA-256 校验文件并自检
+          SHA256_FILENAME="${APK_FILENAME}.sha256"
+          (
+            cd "${OUT_DIR}"
+            sha256sum "${APK_FILENAME}" > "${SHA256_FILENAME}"
+            sha256sum -c "${SHA256_FILENAME}"
+          )
+
+          echo "apk_filename=${APK_FILENAME}" >> "${GITHUB_OUTPUT}"
+          echo "sha256_filename=${SHA256_FILENAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload verified release APK and SHA-256 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bilingual-reader-v${{ steps.precheck.outputs.expected_version }}-arm64-release
+          path: |
+            ${{ steps.sign_apk.outputs.out_dir }}/${{ steps.verify_signed.outputs.apk_filename }}
+            ${{ steps.sign_apk.outputs.out_dir }}/${{ steps.verify_signed.outputs.sha256_filename }}
+          retention-days: 7
+          if-no-files-found: error
+
+  publish-android-release:
+    needs: build-and-sign-android-apk
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download verified Android release artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: bilingual-reader-v${{ needs.build-and-sign-android-apk.outputs.version }}-arm64-release
+          path: ${{ runner.temp }}/release-assets
+
+      - name: Re-verify APK SHA-256 before uploading to Release
+        shell: bash
+        env:
+          SHA256_FILENAME: ${{ needs.build-and-sign-android-apk.outputs.sha256_filename }}
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/release-assets"
+          sha256sum -c "${SHA256_FILENAME}"
+
+      - name: Attach Android APK and SHA-256 to Draft Release
+        uses: actions/github-script@v7
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          ASSETS_DIR: ${{ runner.temp }}/release-assets
+          APK_FILENAME: ${{ needs.build-and-sign-android-apk.outputs.apk_filename }}
+          SHA256_FILENAME: ${{ needs.build-and-sign-android-apk.outputs.sha256_filename }}
+        with:
+          script: |
+            const fs = require('node:fs');
+            const path = require('node:path');
+
+            const { owner, repo } = context.repo;
+            const releaseTag = process.env.RELEASE_TAG;
+            const assetsDir = process.env.ASSETS_DIR;
+            const apkFilename = process.env.APK_FILENAME;
+            const sha256Filename = process.env.SHA256_FILENAME;
+            const runId = String(context.runId);
+
+            async function findReleaseByTagPaginated() {
+              const releases = await github.paginate(github.rest.repos.listReleases, {
+                owner,
+                repo,
+                per_page: 100,
+              });
+              return releases.find((r) => r.tag_name === releaseTag) || null;
+            }
+
+            const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+            let release = await findReleaseByTagPaginated();
+            if (!release) {
+              try {
+                const created = await github.rest.repos.createRelease({
+                  owner,
+                  repo,
+                  tag_name: releaseTag,
+                  name: `Bilingual Reader ${releaseTag}`,
+                  draft: true,
+                  prerelease: false,
+                });
+                release = created.data;
+                core.info(`Created new Draft Release #${release.id} for ${releaseTag}`);
+              } catch (err) {
+                const status = err && typeof err === 'object' ? err.status : undefined;
+                if (status === 403 || status === 404) {
+                  core.setFailed(
+                    `GITHUB_TOKEN lacks permission to create or access Release (HTTP ${status}). Verify repository Actions workflow permissions.`,
+                  );
+                  return;
+                }
+                if (status === 422) {
+                  // 并发创建竞争（如与桌面发布工作流并行）：最多等待 60 秒轮询分页列表
+                  core.info(`Release creation returned 422 for ${releaseTag}; polling paginated list up to 60s...`);
+                  for (let attempt = 1; attempt <= 12; attempt++) {
+                    await sleep(5000);
+                    release = await findReleaseByTagPaginated();
+                    if (release) break;
+                  }
+                  if (!release) {
+                    core.setFailed(`Release for ${releaseTag} was not found after 60s retry following 422.`);
+                    return;
+                  }
+                } else {
+                  throw err;
+                }
+              }
+            } else {
+              core.info(`Reusing existing Release #${release.id} (draft=${release.draft}) for ${releaseTag}`);
+            }
+
+            // 保护已公开 Release：若 draft === false，默认停止上传，防止未经确认直接公开
+            if (!release.draft) {
+              core.setFailed(
+                `Target Release #${release.id} (${releaseTag}) is already published (draft=false). Refusing to upload without explicit authorization.`,
+              );
+              return;
+            }
+
+            async function uploadRecoverably(filename, contentType) {
+              const filePath = path.join(assetsDir, filename);
+              const data = fs.readFileSync(filePath);
+              const existingAssets = await github.paginate(github.rest.repos.listReleaseAssets, {
+                owner,
+                repo,
+                release_id: release.id,
+                per_page: 100,
+              });
+              const oldAsset = existingAssets.find((a) => a.name === filename);
+
+              if (!oldAsset) {
+                await github.rest.repos.uploadReleaseAsset({
+                  owner,
+                  repo,
+                  release_id: release.id,
+                  name: filename,
+                  data,
+                  headers: {
+                    'content-type': contentType,
+                    'content-length': data.length,
+                  },
+                });
+                core.info(`Uploaded asset: ${filename}`);
+                return;
+              }
+
+              // 失败可恢复替换：先上传临时名，成功后再删旧同名资产并改名，绝不触碰 .dmg/.exe 等其他资产
+              const tempName = `${filename}.tmp-${runId}`;
+              const uploaded = await github.rest.repos.uploadReleaseAsset({
+                owner,
+                repo,
+                release_id: release.id,
+                name: tempName,
+                data,
+                headers: {
+                  'content-type': contentType,
+                  'content-length': data.length,
+                },
+              });
+              await github.rest.repos.deleteReleaseAsset({
+                owner,
+                repo,
+                asset_id: oldAsset.id,
+              });
+              await github.rest.repos.updateReleaseAsset({
+                owner,
+                repo,
+                asset_id: uploaded.data.id,
+                name: filename,
+              });
+              core.info(`Replaced existing asset recoverably: ${filename}`);
+            }
+
+            await uploadRecoverably(apkFilename, 'application/vnd.android.package-archive');
+            await uploadRecoverably(sha256Filename, 'text/plain; charset=utf-8');
+
+            core.info(`Draft Release ready: ${release.html_url}`);
