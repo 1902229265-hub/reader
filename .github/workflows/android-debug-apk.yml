@@ -106,6 +106,14 @@ jobs:
           DEBUG_CONFIG="{\"identifier\":\"${ANDROID_DEBUG_IDENTIFIER}\"}"
           npx tauri android init --ci --skip-targets-install --config "${DEBUG_CONFIG}"
 
+      - name: Patch Android MainActivity for native safe-area insets
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/patch-android-safe-area.mjs
+          echo "=== Patched MainActivity.kt ==="
+          find src-tauri/gen/android/app/src/main/java -type f -name 'MainActivity.kt' -exec cat {} +
+
       - name: Build ARM64 debug APK
         shell: bash
         run: |

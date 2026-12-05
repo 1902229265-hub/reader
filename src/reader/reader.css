@@ -990,3 +990,66 @@ ruby.vocab-ruby.vocab-mastering rt.vocab-rt {
     padding-right: 16px;
   }
 }
+
+/* ---- 手机窄屏阅读器顶部栏优化（严格隔离 >=641px 桌面端） ---- */
+@media (max-width: 640px) {
+  .reader-bar {
+    gap: 5px;
+    padding: 4px 8px;
+    overflow: hidden;
+  }
+
+  .reader-bar .title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+  }
+
+  .reader-bar button {
+    flex-shrink: 0;
+    white-space: nowrap;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 44px;
+    padding: 0 8px;
+    font-size: 13px;
+  }
+
+  .translate-banner {
+    top: 53px;
+  }
+
+  .translate-banner.bar-hidden {
+    transform: translateY(-53px);
+  }
+}
+
+/* ---- 极窄屏（≤360px，如 320px 宽度）紧凑适配，确保零横向溢出 ---- */
+@media (max-width: 360px) {
+  .reader-bar {
+    gap: 4px;
+    padding: 4px 6px;
+  }
+
+  .reader-bar .title {
+    font-size: 12px;
+  }
+
+  .reader-bar button {
+    min-height: 40px;
+    padding: 0 6px;
+    font-size: 12px;
+  }
+
+  .translate-banner {
+    top: 49px;
+  }
+
+  .translate-banner.bar-hidden {
+    transform: translateY(-49px);
+  }
+}
