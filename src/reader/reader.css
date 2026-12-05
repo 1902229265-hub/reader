@@ -94,6 +94,36 @@
   transform: scale(0.96);
 }
 
+/* ---- 触控防默认蓝色高亮与防长按误选（严格保留正文与输入框正常选择） ---- */
+.reader-bar button,
+.translate-banner button,
+.toc-item,
+.swatch,
+.ai-preset-pill,
+.ai-guide-details summary,
+.copy-url-btn,
+.settings-guide-btn,
+.reader-toast-link {
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.reader-bar button:focus-visible,
+.toc-item:focus-visible,
+.swatch:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--fg) 55%, transparent);
+  outline-offset: 2px;
+}
+
+.toc-item:active {
+  opacity: 0.88;
+}
+
+.swatch:active {
+  transform: scale(0.95);
+}
+
 .reader-bar button.active {
   border-color: #3b82f6;
   background: color-mix(in srgb, #3b82f6 16%, transparent);

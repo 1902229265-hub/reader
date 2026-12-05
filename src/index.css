@@ -136,6 +136,9 @@ body {
   font: inherit;
   font-size: 14px;
   cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
   transition:
     transform 150ms cubic-bezier(0.22, 1, 0.36, 1),
     background-color 150ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -889,6 +892,18 @@ html.theme-transitioning *::after {
 
 .reader-dropdown-trigger:hover {
   background: var(--dd-trigger-hover-bg, color-mix(in srgb, var(--fg) 6%, transparent));
+}
+
+.reader-dropdown-trigger {
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.reader-dropdown-option {
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .reader-dropdown-trigger:focus-visible {

@@ -33,6 +33,37 @@
   outline-offset: 2px;
 }
 
+/* ---- 触控防默认蓝色高亮与防长按误选（保留输入框正常选择能力） ---- */
+.bs-btn,
+.bs-icon-btn,
+.bs-search-clear,
+.bs-continue-card,
+.bs-cover-frame,
+.bs-card-open,
+.bs-card-menu-btn,
+.bs-list-open,
+.bs-list-menu-btn,
+.bs-filter-tab,
+.bs-view-btn,
+.bs-menu-item,
+.bs-empty-drop,
+.bs-toast-cancel {
+  -webkit-tap-highlight-color: transparent;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.bs-list-open:active {
+  opacity: 0.92;
+}
+
+.bs-filter-tab:active,
+.bs-view-btn:active,
+.bs-icon-btn:active,
+.bs-menu-item:active {
+  opacity: 0.88;
+}
+
 /* ---- 顶栏 ---- */
 .bs-header {
   position: sticky;
