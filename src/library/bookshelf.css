@@ -64,6 +64,24 @@
   opacity: 0.88;
 }
 
+/* ---- iOS 专属：禁用非正文交互控件长按呼出菜单（保留搜索框等输入控件） ---- */
+html[data-platform='ios'] .bs-btn,
+html[data-platform='ios'] .bs-icon-btn,
+html[data-platform='ios'] .bs-search-clear,
+html[data-platform='ios'] .bs-continue-card,
+html[data-platform='ios'] .bs-cover-frame,
+html[data-platform='ios'] .bs-card-open,
+html[data-platform='ios'] .bs-card-menu-btn,
+html[data-platform='ios'] .bs-list-open,
+html[data-platform='ios'] .bs-list-menu-btn,
+html[data-platform='ios'] .bs-filter-tab,
+html[data-platform='ios'] .bs-view-btn,
+html[data-platform='ios'] .bs-menu-item,
+html[data-platform='ios'] .bs-empty-drop,
+html[data-platform='ios'] .bs-toast-cancel {
+  -webkit-touch-callout: none;
+}
+
 /* ---- 顶栏 ---- */
 .bs-header {
   position: sticky;

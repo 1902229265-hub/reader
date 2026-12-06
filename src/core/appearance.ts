@@ -1,4 +1,5 @@
 import { scheduleAndroidSystemBarsSync } from './androidSystemBars';
+import { scheduleIosViewportSync } from './iosViewport';
 
 export type AppearanceMode = 'light' | 'dark';
 
@@ -25,6 +26,7 @@ export function getAppearance(): AppearanceMode {
 export function applyAppearance(mode: AppearanceMode): void {
   document.documentElement.setAttribute('data-appearance', mode);
   scheduleAndroidSystemBarsSync();
+  scheduleIosViewportSync();
 }
 
 export function setAppearance(mode: AppearanceMode): void {

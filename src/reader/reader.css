@@ -1083,3 +1083,83 @@ ruby.vocab-ruby.vocab-mastering rt.vocab-rt {
     transform: translateY(-49px);
   }
 }
+
+/* ---- iOS / iPadOS 专属安全区与触控微调（严格隔离 Android 与桌面端） ---- */
+html[data-platform='ios'] .reading-progress-track {
+  top: env(safe-area-inset-top, 0px);
+}
+
+html[data-platform='ios'] .reader-bar {
+  padding-top: calc(8px + env(safe-area-inset-top, 0px));
+  padding-left: calc(12px + env(safe-area-inset-left, 0px));
+  padding-right: calc(12px + env(safe-area-inset-right, 0px));
+}
+
+html[data-platform='ios'] .translate-banner {
+  top: calc(47px + env(safe-area-inset-top, 0px));
+  padding-left: max(14px, env(safe-area-inset-left, 0px));
+  padding-right: max(14px, env(safe-area-inset-right, 0px));
+}
+
+html[data-platform='ios'] .translate-banner.bar-hidden {
+  transform: translateY(calc(-47px - env(safe-area-inset-top, 0px)));
+}
+
+html[data-platform='ios'] .reader-content {
+  padding-top: calc(68px + env(safe-area-inset-top, 0px));
+  padding-left: max(20px, calc(16px + env(safe-area-inset-left, 0px)));
+  padding-right: max(20px, calc(16px + env(safe-area-inset-right, 0px)));
+  padding-bottom: calc(30vh + env(safe-area-inset-bottom, 0px));
+}
+
+html[data-platform='ios'] .reader-bar button,
+html[data-platform='ios'] .translate-banner button,
+html[data-platform='ios'] .toc-item,
+html[data-platform='ios'] .swatch,
+html[data-platform='ios'] .ai-preset-pill,
+html[data-platform='ios'] .ai-guide-details summary,
+html[data-platform='ios'] .copy-url-btn,
+html[data-platform='ios'] .settings-guide-btn,
+html[data-platform='ios'] .reader-toast-link {
+  -webkit-touch-callout: none;
+}
+
+@media (max-width: 700px) {
+  html[data-platform='ios'] .panel,
+  html[data-platform='ios'] .panel.toc,
+  html[data-platform='ios'] .word-card {
+    padding-bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+  }
+}
+
+@media (max-width: 640px) {
+  html[data-platform='ios'] .reader-bar {
+    padding-top: calc(4px + env(safe-area-inset-top, 0px));
+    padding-left: calc(8px + env(safe-area-inset-left, 0px));
+    padding-right: calc(8px + env(safe-area-inset-right, 0px));
+  }
+
+  html[data-platform='ios'] .translate-banner {
+    top: calc(53px + env(safe-area-inset-top, 0px));
+  }
+
+  html[data-platform='ios'] .translate-banner.bar-hidden {
+    transform: translateY(calc(-53px - env(safe-area-inset-top, 0px)));
+  }
+}
+
+@media (max-width: 360px) {
+  html[data-platform='ios'] .reader-bar {
+    padding-top: calc(4px + env(safe-area-inset-top, 0px));
+    padding-left: calc(6px + env(safe-area-inset-left, 0px));
+    padding-right: calc(6px + env(safe-area-inset-right, 0px));
+  }
+
+  html[data-platform='ios'] .translate-banner {
+    top: calc(49px + env(safe-area-inset-top, 0px));
+  }
+
+  html[data-platform='ios'] .translate-banner.bar-hidden {
+    transform: translateY(calc(-49px - env(safe-area-inset-top, 0px)));
+  }
+}

@@ -1,0 +1,357 @@
+# Generates an UNSIGNED ARM64 IPA (UNSIGNED / RE-SIGN REQUIRED before installing on iOS devices).
+
+name: iOS Unsigned ARM64 IPA (Re-sign Required)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-unsigned-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '22'
+  IOS_BUNDLE_IDENTIFIER: 'com.bilingual.reader'
+
+jobs:
+  build-ios-unsigned-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js, Rust (aarch64-apple-ios) and Xcode info
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+
+      - name: Setup Rust toolchain (with aarch64-apple-ios)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Print toolchain versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Node: $(node -v)"
+          echo "Rust: $(rustc --version)"
+          xcodebuild -version
+
+      - name: Install frontend dependencies and export APP_VERSION
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+
+          APP_VERSION=$(node -p "require('./package.json').version")
+          test -n "${APP_VERSION}"
+
+          TAURI_VERSION=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          TAURI_ID=$(node -p "require('./src-tauri/tauri.conf.json').identifier")
+          if [ "${TAURI_VERSION}" != "${APP_VERSION}" ]; then
+            echo "::error::Version mismatch: tauri.conf.json (${TAURI_VERSION}) != package.json (${APP_VERSION})"
+            exit 1
+          fi
+          if [ "${TAURI_ID}" != "${IOS_BUNDLE_IDENTIFIER}" ]; then
+            echo "::error::Identifier mismatch: tauri.conf.json (${TAURI_ID}) != ${IOS_BUNDLE_IDENTIFIER}"
+            exit 1
+          fi
+
+          echo "APP_VERSION=${APP_VERSION}" >> "${GITHUB_ENV}"
+          echo "Exported APP_VERSION=${APP_VERSION} (identifier=${TAURI_ID})"
+
+      - name: Inspect Tauri iOS CLI capabilities and initialize iOS project
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "=== Tauri CLI version ==="
+          npx --no-install tauri --version
+
+          echo "=== tauri ios init --help ==="
+          INIT_HELP=$(npx --no-install tauri ios init --help)
+          printf '%s\n' "${INIT_HELP}"
+
+          echo "=== tauri ios build --help ==="
+          BUILD_HELP=$(npx --no-install tauri ios build --help)
+          printf '%s\n' "${BUILD_HELP}"
+
+          if ! printf '%s\n' "${INIT_HELP}" | grep -q -- '--ci'; then
+            echo "::error::Locked Tauri CLI does not advertise --ci on 'tauri ios init'; refusing to guess."
+            exit 1
+          fi
+          if ! printf '%s\n' "${INIT_HELP}" | grep -q -- '--skip-targets-install'; then
+            echo "::error::Locked Tauri CLI does not advertise --skip-targets-install on 'tauri ios init'; refusing to guess."
+            exit 1
+          fi
+
+          if printf '%s\n' "${BUILD_HELP}" | grep -q -- '--no-sign' && printf '%s\n' "${BUILD_HELP}" | grep -q -- '--archive-only'; then
+            echo "TAURI_NATIVE_NO_SIGN=true" >> "${GITHUB_ENV}"
+          else
+            echo "TAURI_NATIVE_NO_SIGN=false" >> "${GITHUB_ENV}"
+          fi
+
+          # 无虚假 Team ID、不修改仓库内 tauri.conf.json
+          npx --no-install tauri ios init --ci --skip-targets-install
+
+          XCODEPROJ=$(find src-tauri/gen/apple -maxdepth 2 -type d -name '*.xcodeproj' | sort | head -n 1 || true)
+          if [ -z "${XCODEPROJ}" ]; then
+            echo "::error::Failed to locate generated .xcodeproj under src-tauri/gen/apple after tauri ios init."
+            exit 1
+          fi
+          echo "Initialized Xcode project: ${XCODEPROJ}"
+
+      - name: Build unsigned ARM64 Release xcarchive
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${TAURI_NATIVE_NO_SIGN}" = "true" ]; then
+            echo "Using Tauri native unsigned archive path (--no-sign --archive-only)..."
+            npx --no-install tauri ios build --ci --target aarch64 --no-sign --archive-only
+
+            ARCHIVES=()
+            while IFS= read -r line; do
+              [ -n "${line}" ] && ARCHIVES+=("${line}")
+            done < <(find src-tauri/gen/apple -type d -name '*.xcarchive' | sort)
+            if [ "${#ARCHIVES[@]}" -ne 1 ]; then
+              echo "::error::Expected exactly 1 .xcarchive from tauri ios build, found ${#ARCHIVES[@]}:"
+              printf '  %s\n' "${ARCHIVES[@]}"
+              exit 1
+            fi
+            ARCHIVE_PATH="${ARCHIVES[0]}"
+          else
+            echo "Locked Tauri CLI lacks --no-sign/--archive-only; using verified xcodebuild unsigned compat path..."
+            PROJECTS=()
+            while IFS= read -r line; do
+              [ -n "${line}" ] && PROJECTS+=("${line}")
+            done < <(find src-tauri/gen/apple -maxdepth 2 -type d -name '*.xcodeproj' | sort)
+            if [ "${#PROJECTS[@]}" -ne 1 ]; then
+              echo "::error::Expected exactly 1 .xcodeproj under src-tauri/gen/apple, found ${#PROJECTS[@]}"
+              exit 1
+            fi
+            PROJECT_PATH="${PROJECTS[0]}"
+
+            # 确认 Xcode 工程确实包含 Rust / Cargo 构建脚本阶段，避免编出空壳
+            PBXPROJ="${PROJECT_PATH}/project.pbxproj"
+            if [ ! -f "${PBXPROJ}" ] || ! grep -Eqi 'tauri ios xcode-script|cargo' "${PBXPROJ}"; then
+              echo "::error::Generated Xcode project does not contain a Rust/Cargo build phase (${PBXPROJ})."
+              exit 1
+            fi
+
+            SCHEME_NAME=$(xcodebuild -list -project "${PROJECT_PATH}" | sed -n '/Schemes:/,$p' | tail -n +2 | sed 's/^[[:space:]]*//' | grep '_iOS$' | head -n 1 || true)
+            if [ -z "${SCHEME_NAME}" ]; then
+              echo "::error::Could not determine *_iOS scheme from ${PROJECT_PATH}"
+              xcodebuild -list -project "${PROJECT_PATH}"
+              exit 1
+            fi
+
+            ARCHIVE_PATH="${RUNNER_TEMP}/BilingualReader_unsigned.xcarchive"
+            rm -rf "${ARCHIVE_PATH}"
+
+            echo "Archiving project=${PROJECT_PATH}, scheme=${SCHEME_NAME} -> ${ARCHIVE_PATH}"
+            xcodebuild archive \
+              -project "${PROJECT_PATH}" \
+              -scheme "${SCHEME_NAME}" \
+              -destination 'generic/platform=iOS' \
+              -archivePath "${ARCHIVE_PATH}" \
+              -sdk iphoneos \
+              -configuration Release \
+              -arch arm64 \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" \
+              DEVELOPMENT_TEAM="" \
+              AD_HOC_CODE_SIGNING_ALLOWED=NO
+          fi
+
+          if [ ! -d "${ARCHIVE_PATH}" ]; then
+            echo "::error::Archive directory not found: ${ARCHIVE_PATH}"
+            exit 1
+          fi
+          echo "ARCHIVE_PATH=${ARCHIVE_PATH}" >> "${GITHUB_ENV}"
+          echo "Built unsigned archive: ${ARCHIVE_PATH}"
+
+      - name: Verify archive app bundle is strictly unsigned
+        shell: bash
+        run: |
+          set -euo pipefail
+          APPS=()
+          while IFS= read -r line; do
+            [ -n "${line}" ] && APPS+=("${line}")
+          done < <(find "${ARCHIVE_PATH}/Products/Applications" -maxdepth 1 -type d -name '*.app' | sort)
+          if [ "${#APPS[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 .app in ${ARCHIVE_PATH}/Products/Applications, found ${#APPS[@]}"
+            exit 1
+          fi
+          APP_PATH="${APPS[0]}"
+          echo "Checking unsigned status of: ${APP_PATH}"
+
+          # 严禁存在 _CodeSignature 目录，也严禁通过删除来掩盖意外签名
+          SIG_DIRS=$(find "${APP_PATH}" -name "_CodeSignature" -type d)
+          if [ -n "${SIG_DIRS}" ]; then
+            echo "::error::Unexpected _CodeSignature directory found (refusing to strip):"
+            printf '%s\n' "${SIG_DIRS}"
+            exit 1
+          fi
+
+          MAIN_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${APP_PATH}/Info.plist")
+          test -n "${MAIN_EXEC}"
+          MAIN_BIN="${APP_PATH}/${MAIN_EXEC}"
+          if [ ! -f "${MAIN_BIN}" ]; then
+            echo "::error::Main Mach-O executable not found: ${MAIN_BIN}"
+            exit 1
+          fi
+
+          TARGETS=("${APP_PATH}" "${MAIN_BIN}")
+          while IFS= read -r nested; do
+            [ -n "${nested}" ] && TARGETS+=("${nested}")
+          done < <(find "${APP_PATH}" -mindepth 1 \( -name '*.framework' -o -name '*.appex' -o -name '*.dylib' \) | sort)
+
+          for target in "${TARGETS[@]}"; do
+            echo "Verifying unsigned target: ${target}"
+            set +e
+            CS_OUT=$(codesign --display --verbose=2 "${target}" 2>&1)
+            CS_RC=$?
+            set -e
+
+            if [ "${CS_RC}" -eq 0 ]; then
+              echo "::error::Target is unexpectedly signed (exit 0): ${target}"
+              printf '%s\n' "${CS_OUT}"
+              exit 1
+            fi
+            if printf '%s\n' "${CS_OUT}" | grep -Eqi 'Signature=adhoc|adhoc'; then
+              echo "::error::Target has an ad-hoc signature (disallowed): ${target}"
+              printf '%s\n' "${CS_OUT}"
+              exit 1
+            fi
+            if ! printf '%s\n' "${CS_OUT}" | grep -Fq 'code object is not signed at all'; then
+              echo "::error::Unexpected codesign failure (not cleanly unsigned) for ${target}:"
+              printf '%s\n' "${CS_OUT}"
+              exit 1
+            fi
+          done
+
+          echo "APP_PATH=${APP_PATH}" >> "${GITHUB_ENV}"
+          echo "All ${#TARGETS[@]} target(s) confirmed strictly unsigned."
+
+      - name: Package unsigned IPA and generate SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_DIR="${RUNNER_TEMP}/ipa-stage"
+          OUT_DIR="${RUNNER_TEMP}/ipa-out"
+          rm -rf "${STAGE_DIR}" "${OUT_DIR}"
+          mkdir -p "${STAGE_DIR}/Payload" "${OUT_DIR}"
+
+          cp -R "${APP_PATH}" "${STAGE_DIR}/Payload/"
+
+          IPA_FILENAME="Bilingual.Reader_${APP_VERSION}_ios_arm64_unsigned.ipa"
+          SHA256_FILENAME="${IPA_FILENAME}.sha256"
+
+          (
+            cd "${STAGE_DIR}"
+            zip -qr -X "${OUT_DIR}/${IPA_FILENAME}" Payload
+          )
+
+          (
+            cd "${OUT_DIR}"
+            shasum -a 256 "${IPA_FILENAME}" > "${SHA256_FILENAME}"
+            cat "${SHA256_FILENAME}"
+          )
+
+          echo "OUT_DIR=${OUT_DIR}" >> "${GITHUB_ENV}"
+          echo "IPA_FILENAME=${IPA_FILENAME}" >> "${GITHUB_ENV}"
+          echo "SHA256_FILENAME=${SHA256_FILENAME}" >> "${GITHUB_ENV}"
+
+      - name: End-to-end verification of final unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          IPA_FILE="${OUT_DIR}/${IPA_FILENAME}"
+
+          # 1. 校验纯文件名 .sha256
+          (
+            cd "${OUT_DIR}"
+            shasum -a 256 -c "${SHA256_FILENAME}"
+          )
+
+          # 2. 检查 IPA 压缩包完整性
+          unzip -tq "${IPA_FILE}"
+
+          # 3. 断言无 __MACOSX/ 且 Payload/*.app/Info.plist 有且仅有 1 个
+          ZIP_LIST=$(unzip -Z1 "${IPA_FILE}")
+          if printf '%s\n' "${ZIP_LIST}" | grep -q '^__MACOSX/'; then
+            echo "::error::IPA contains forbidden __MACOSX/ entries"
+            exit 1
+          fi
+          PLIST_ENTRIES=()
+          while IFS= read -r entry; do
+            [ -n "${entry}" ] && PLIST_ENTRIES+=("${entry}")
+          done < <(printf '%s\n' "${ZIP_LIST}" | grep -E '^Payload/[^/]+\.app/Info\.plist$')
+          if [ "${#PLIST_ENTRIES[@]}" -ne 1 ]; then
+            echo "::error::Expected exactly 1 Payload/<App>.app/Info.plist in IPA, found ${#PLIST_ENTRIES[@]}"
+            printf '  %s\n' "${PLIST_ENTRIES[@]}"
+            exit 1
+          fi
+
+          # 4. 解压最终 IPA 到全新独立临时目录
+          VERIFY_DIR="${RUNNER_TEMP}/ipa-verify-extract"
+          rm -rf "${VERIFY_DIR}"
+          mkdir -p "${VERIFY_DIR}"
+          unzip -q "${IPA_FILE}" -d "${VERIFY_DIR}"
+
+          # 5. 检查解压后唯一 Info.plist 的 Bundle ID 与版本号
+          EXTRACTED_PLIST="${VERIFY_DIR}/${PLIST_ENTRIES[0]}"
+          EXTRACTED_APP=$(dirname "${EXTRACTED_PLIST}")
+          ACTUAL_BUNDLE_ID=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "${EXTRACTED_PLIST}")
+          ACTUAL_SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${EXTRACTED_PLIST}")
+          echo "Extracted IPA Bundle ID : ${ACTUAL_BUNDLE_ID}"
+          echo "Extracted IPA Version   : ${ACTUAL_SHORT_VER}"
+
+          if [ "${ACTUAL_BUNDLE_ID}" != "${IOS_BUNDLE_IDENTIFIER}" ]; then
+            echo "::error::CFBundleIdentifier mismatch: expected '${IOS_BUNDLE_IDENTIFIER}', got '${ACTUAL_BUNDLE_ID}'"
+            exit 1
+          fi
+          if [ "${ACTUAL_SHORT_VER}" != "${APP_VERSION}" ]; then
+            echo "::error::CFBundleShortVersionString mismatch: expected '${APP_VERSION}', got '${ACTUAL_SHORT_VER}'"
+            exit 1
+          fi
+
+          # 6. 读取 CFBundleExecutable 并确认主二进制存在
+          EXTRACTED_EXEC=$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "${EXTRACTED_PLIST}")
+          EXTRACTED_BIN="${EXTRACTED_APP}/${EXTRACTED_EXEC}"
+          if [ ! -f "${EXTRACTED_BIN}" ]; then
+            echo "::error::Extracted main executable missing: ${EXTRACTED_BIN}"
+            exit 1
+          fi
+
+          # 7. 对解压自最终 IPA 的真实主二进制执行 lipo -info 断言包含 arm64
+          LIPO_INFO=$(lipo -info "${EXTRACTED_BIN}")
+          echo "lipo -info: ${LIPO_INFO}"
+          if ! printf '%s\n' "${LIPO_INFO}" | grep -qw 'arm64'; then
+            echo "::error::Extracted executable does not contain arm64 architecture: ${LIPO_INFO}"
+            exit 1
+          fi
+
+      - name: Upload unsigned ARM64 IPA artifact (re-sign required)
+        uses: actions/upload-artifact@v4
+        with:
+          name: bilingual-reader-ios-arm64-unsigned-resign-required
+          path: |
+            ${{ env.OUT_DIR }}/${{ env.IPA_FILENAME }}
+            ${{ env.OUT_DIR }}/${{ env.SHA256_FILENAME }}
+          retention-days: 7
+          if-no-files-found: error

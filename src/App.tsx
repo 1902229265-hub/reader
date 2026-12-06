@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { scheduleAndroidSystemBarsSync } from './core/androidSystemBars';
 import { requestPersistentStorage } from './core/db';
+import { initIosPlatformAttribute, scheduleIosViewportSync } from './core/iosViewport';
 import { recoverStalePdfImports } from './core/library';
 import type { Book } from './core/types';
 import BackupPage from './library/BackupPage';
@@ -35,24 +36,34 @@ export default function App() {
       });
   }, []);
 
-  // 启动完成、视图切换（书架/阅读器/生词本/备份）或阅读器主题变化后同步 Android 系统栏
+  // 启动完成、视图切换（书架/阅读器/生词本/备份）或阅读器主题变化后同步移动端系统栏/安全区
   useEffect(() => {
-    return scheduleAndroidSystemBarsSync();
+    initIosPlatformAttribute();
+    const cancelAndroid = scheduleAndroidSystemBarsSync();
+    const cancelIos = scheduleIosViewportSync();
+    return () => {
+      cancelAndroid();
+      cancelIos();
+    };
   }, [view.name, readerTheme]);
 
   // 系统深浅色变化时同步一次系统栏（以当前 DOM 实际背景色为准）
   useEffect(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
     const mql = window.matchMedia('(prefers-color-scheme: dark)');
-    let cancelRaf: (() => void) | null = null;
+    let cancelAndroid: (() => void) | null = null;
+    let cancelIos: (() => void) | null = null;
     const handleChange = () => {
-      cancelRaf?.();
-      cancelRaf = scheduleAndroidSystemBarsSync();
+      cancelAndroid?.();
+      cancelIos?.();
+      cancelAndroid = scheduleAndroidSystemBarsSync();
+      cancelIos = scheduleIosViewportSync();
     };
     mql.addEventListener('change', handleChange);
     return () => {
       mql.removeEventListener('change', handleChange);
-      cancelRaf?.();
+      cancelAndroid?.();
+      cancelIos?.();
     };
   }, []);
 
