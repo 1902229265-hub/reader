@@ -893,7 +893,10 @@ export default function ContinuousReader({ book, onClose }: Props) {
   return (
     <ReaderTranslationContext.Provider value={translationContextValue}>
       <div className="reader-root" style={cssVars} onMouseMove={onRootMouseMove}>
-        <div className="reading-progress-track" aria-hidden="true">
+        <div
+          className={`reading-progress-track${effectiveBarHidden ? ' hidden' : ''}`}
+          aria-hidden="true"
+        >
           <div ref={progressFillRef} className="reading-progress-fill" />
         </div>
 

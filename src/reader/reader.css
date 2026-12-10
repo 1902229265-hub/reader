@@ -39,6 +39,22 @@
   }
 }
 
+@supports (-webkit-touch-callout: none) {
+  .reading-progress-track {
+    transition: opacity 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .reading-progress-track.hidden {
+    opacity: 0;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .reading-progress-track {
+      transition: none;
+    }
+  }
+}
+
 .reader-bar {
   position: fixed;
   top: 0;
