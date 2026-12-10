@@ -161,6 +161,14 @@ jobs:
             ARCHIVE_PATH="${RUNNER_TEMP}/BilingualReader_unsigned.xcarchive"
             rm -rf "${ARCHIVE_PATH}"
 
+            # 兼容路径不会触发 tauri.conf.json 的 beforeBuildCommand，需先显式以原生模式构建前端产物（关闭 PWA）
+            echo "Building frontend assets for xcodebuild compat path (TAURI_ENV_PLATFORM=ios)..."
+            TAURI_ENV_PLATFORM=ios npm run build
+            if [ ! -s "dist/index.html" ]; then
+              echo "::error::Frontend build succeeded but dist/index.html is missing or empty."
+              exit 1
+            fi
+
             echo "Archiving project=${PROJECT_PATH}, scheme=${SCHEME_NAME} -> ${ARCHIVE_PATH}"
             xcodebuild archive \
               -project "${PROJECT_PATH}" \

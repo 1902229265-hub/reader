@@ -1,6 +1,8 @@
-import { readActivePageBackgroundHex } from './androidSystemBars';
+import { normalizeCssColorToHex, readActivePageBackgroundHex } from './androidSystemBars';
 
 let lastSyncedIosHex: string | null = null;
+let activeSyncSeq = 0;
+let activeRafId: number | null = null;
 
 /**
  * 精确识别 iOS（iPhone / iPad / iPod）及 iPadOS 桌面模式（MacIntel + 多点触控），
@@ -37,7 +39,33 @@ export function initIosPlatformAttribute(): boolean {
 }
 
 /**
- * 仅在 iOS / iPadOS 环境下，动态读取当前页面实际生效背景色（不硬编码主题映射），
+ * 优先直接读取阅读器根节点的自定义变量 --bg（目标色，不受 250ms background-color 过渡插值影响），
+ * 避免过渡期间采样到中间色；非阅读器页面（书架/生词本/备份无根背景过渡）回退至实时计算背景色。
+ */
+function readIosTargetBackgroundHex(preferredEl?: HTMLElement | null): string | null {
+  if (typeof document === 'undefined') return null;
+
+  const readerCandidates: Array<HTMLElement | null> = [
+    preferredEl ?? null,
+    document.querySelector<HTMLElement>('.reader-root'),
+  ];
+  for (const el of readerCandidates) {
+    if (!el) continue;
+    const inlineVar = normalizeCssColorToHex(el.style.getPropertyValue('--bg'));
+    if (inlineVar) return inlineVar;
+    if (typeof window !== 'undefined' && typeof window.getComputedStyle === 'function') {
+      const computedVar = normalizeCssColorToHex(
+        window.getComputedStyle(el).getPropertyValue('--bg'),
+      );
+      if (computedVar) return computedVar;
+    }
+  }
+
+  return readActivePageBackgroundHex(preferredEl);
+}
+
+/**
+ * 仅在 iOS / iPadOS 环境下，动态读取当前页面目标背景色（不硬编码主题映射），
  * 同步更新 documentElement 背景色与 <meta name="theme-color">，并对相同颜色去重。
  */
 export function syncIosViewportTheme(preferredEl?: HTMLElement | null): string | null {
@@ -47,7 +75,7 @@ export function syncIosViewportTheme(preferredEl?: HTMLElement | null): string |
 
   document.documentElement.setAttribute('data-platform', 'ios');
 
-  const bgHex = readActivePageBackgroundHex(preferredEl);
+  const bgHex = readIosTargetBackgroundHex(preferredEl);
   if (!bgHex) return null;
 
   if (bgHex === lastSyncedIosHex) {
@@ -72,25 +100,52 @@ export function syncIosViewportTheme(preferredEl?: HTMLElement | null): string |
 }
 
 /**
- * 在下一帧 DOM 样式更新完成后同步 iOS 安全区背景色与 theme-color，返回取消函数。
+ * 在下一帧 DOM 样式更新完成后同步 iOS 安全区背景色与 theme-color，返回仅作用于当次调度的取消函数。
+ * 连续调度时自动取消旧的未执行帧，且旧取消函数不会误取消后续新调度。
  */
 export function scheduleIosViewportSync(preferredEl?: HTMLElement | null): () => void {
   if (typeof window === 'undefined' || !isIosWebKitEnvironment()) {
     return () => {};
   }
+
+  if (activeRafId !== null && typeof window.cancelAnimationFrame === 'function') {
+    window.cancelAnimationFrame(activeRafId);
+    activeRafId = null;
+  }
+
+  const seq = ++activeSyncSeq;
+
   if (typeof window.requestAnimationFrame === 'function') {
     const rafId = window.requestAnimationFrame(() => {
+      if (seq !== activeSyncSeq) return;
+      activeRafId = null;
       syncIosViewportTheme(preferredEl);
     });
+    activeRafId = rafId;
     return () => {
-      window.cancelAnimationFrame(rafId);
+      if (seq !== activeSyncSeq) return;
+      if (activeRafId === rafId && typeof window.cancelAnimationFrame === 'function') {
+        window.cancelAnimationFrame(rafId);
+        activeRafId = null;
+      }
+      activeSyncSeq++;
     };
   }
+
   syncIosViewportTheme(preferredEl);
   return () => {};
 }
 
-/** 仅供测试重置去重缓存 */
+/** 仅供测试重置去重缓存与调度状态 */
 export function resetIosViewportSyncCache(): void {
+  if (
+    activeRafId !== null &&
+    typeof window !== 'undefined' &&
+    typeof window.cancelAnimationFrame === 'function'
+  ) {
+    window.cancelAnimationFrame(activeRafId);
+  }
+  activeRafId = null;
+  activeSyncSeq = 0;
   lastSyncedIosHex = null;
 }

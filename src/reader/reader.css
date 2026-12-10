@@ -1102,7 +1102,7 @@ html[data-platform='ios'] .translate-banner {
 }
 
 html[data-platform='ios'] .translate-banner.bar-hidden {
-  transform: translateY(calc(-47px - env(safe-area-inset-top, 0px)));
+  transform: translateY(-47px);
 }
 
 html[data-platform='ios'] .reader-content {
@@ -1144,7 +1144,7 @@ html[data-platform='ios'] .reader-toast-link {
   }
 
   html[data-platform='ios'] .translate-banner.bar-hidden {
-    transform: translateY(calc(-53px - env(safe-area-inset-top, 0px)));
+    transform: translateY(-53px);
   }
 }
 
@@ -1160,6 +1160,6 @@ html[data-platform='ios'] .reader-toast-link {
   }
 
   html[data-platform='ios'] .translate-banner.bar-hidden {
-    transform: translateY(calc(-49px - env(safe-area-inset-top, 0px)));
+    transform: translateY(-49px);
   }
 }
